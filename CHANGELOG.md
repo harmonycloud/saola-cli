@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-15
+
 ### Added
 - `get middleware` and `get operator` show the selected package `VERSION` and an independent `UPGRADE` column in table and wide output. The summary distinguishes in-flight work, retries, success, failure and missing history.
 - Command tests exercise upgrade waits, process exit codes, status tables and server-generated Action names. `make test` and CI also check E2E cleanup without a cluster.

@@ -2,7 +2,7 @@
 
 [中文](saola-cli-usage.md) | **English**
 
-> This guide covers the development branch. Check the build with `saola version`. If automation relies on exit codes, start with [Check an instance upgrade](#check-an-instance-upgrade).
+> This guide covers Saola CLI v1.2.0. Check the build with `saola version`. If automation relies on exit codes, start with [Check an instance upgrade](#check-an-instance-upgrade).
 
 ## Table of Contents
 
@@ -407,7 +407,7 @@ saola get middleware my-redis -n my-ns -o json |
 - Repeat the command with the same version and baseline to resume waiting for an outstanding request. A timeout ends only the client wait. The CLI reports observed failures while publication retries. Once the request has ended, running the command again can start another publication.
 - A different target is rejected while a request is queued. With only a pending publication record, the CLI warns and submits the new target. Use `get` for inspection to avoid changing targets.
 
-**Compatibility.** OpenSaola v1.6.0 may omit upgrade results. The development CLI still checks the actual version, baseline and current-generation state. saola-cli v1.1.0 lacks the `UPGRADE` column and can report success while the old version is `Available`. Update the CLI first for automation that relies on exit codes.
+**Compatibility.** OpenSaola v1.6.0 may omit upgrade results. Saola CLI v1.2.0 still checks the actual version, baseline and current-generation state. saola-cli v1.1.0 lacks the `UPGRADE` column and can report success while the old version is `Available`. Update the CLI first for automation that relies on exit codes.
 
 ---
 
