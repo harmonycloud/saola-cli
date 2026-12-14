@@ -58,6 +58,8 @@ type middlewareRow struct {
 	NAMESPACE string
 	BASELINE  string
 	STATE     string
+	VERSION   string
+	UPGRADE   string
 	AGE       string
 }
 
@@ -113,42 +115,31 @@ func (o *GetOptions) Run(ctx context.Context) error {
 		}
 	}
 
-	// Single-object get.
-	//
-	// 获取单个对象。
-	// Middleware resources default to the "default" namespace when no namespace is specified,
-	// matching kubectl behavior for namespaced resources.
-	//
-	// Middleware 资源在未指定 namespace 时默认使用 "default"，与 kubectl 对 namespaced 资源的行为一致。
-	if o.Name != "" {
-		ns := o.Namespace
-		if ns == "" {
-			ns = o.Config.Namespace
+	if o.Name != "" && o.AllNamespaces {
+		return fmt.Errorf("cannot get Middleware by name across all namespaces")
+	}
+	var ns string
+	if !o.AllNamespaces {
+		ns, err = o.Config.ResolveNamespace(o.Namespace, "")
+		if err != nil {
+			return err
 		}
-		if ns == "" {
-			ns = "default"
+	}
+	if printer.IsStructured(o.Output) {
+		manifest, err := zeusk8s.ReadManifest(ctx, cli, "Middleware", ns, o.Name)
+		if err != nil {
+			return err
 		}
+		return p.Print(os.Stdout, manifest)
+	}
 
+	if o.Name != "" {
 		mw, getErr := zeusk8s.GetMiddleware(ctx, cli, o.Name, ns)
 		if getErr != nil {
 			return fmt.Errorf("get middleware %s/%s: %w", ns, o.Name, getErr)
 		}
 
 		return printMiddlewares(p, []zeusv1.Middleware{*mw}, o.Output)
-	}
-
-	// List mode: respect --all-namespaces vs configured namespace.
-	//
-	// 列表模式：支持 --all-namespaces 或 namespace 范围。
-	ns := ""
-	if !o.AllNamespaces {
-		ns = o.Namespace
-		if ns == "" {
-			ns = o.Config.Namespace
-		}
-		if ns == "" {
-			ns = "default"
-		}
 	}
 
 	items, listErr := zeusk8s.ListMiddlewares(ctx, cli, ns, sigs.MatchingLabels{})
@@ -167,6 +158,8 @@ type middlewareWideRow struct {
 	NAMESPACE string
 	BASELINE  string
 	STATE     string
+	VERSION   string
+	UPGRADE   string
 	AGE       string
 	LABELS    string
 }
@@ -175,13 +168,6 @@ type middlewareWideRow struct {
 //
 // 用指定的 printer 输出 Middleware 列表，支持 table/wide/yaml/json/name 格式。
 func printMiddlewares(p printer.Printer, items []zeusv1.Middleware, format string) error {
-	// For structured formats, marshal the full objects.
-	//
-	// 结构化格式直接输出完整对象。
-	if format == "yaml" || format == "json" {
-		return p.Print(os.Stdout, items)
-	}
-
 	// name format: output "middleware/name" per line.
 	//
 	// name 格式：每行输出 "middleware/name"。
@@ -204,6 +190,8 @@ func printMiddlewares(p printer.Printer, items []zeusv1.Middleware, format strin
 				NAMESPACE: mw.Namespace,
 				BASELINE:  mw.Spec.Baseline,
 				STATE:     string(mw.Status.State),
+				VERSION:   mw.Labels[zeusv1.LabelPackageVersion],
+				UPGRADE:   cmdutil.UpgradeSummary(&mw, mw.Status.Conditions),
 				AGE:       cmdutil.FormatAge(time.Since(mw.CreationTimestamp.Time)),
 				LABELS:    formatLabelsShort(mw.Labels),
 			})
@@ -221,6 +209,8 @@ func printMiddlewares(p printer.Printer, items []zeusv1.Middleware, format strin
 			NAMESPACE: mw.Namespace,
 			BASELINE:  mw.Spec.Baseline,
 			STATE:     string(mw.Status.State),
+			VERSION:   mw.Labels[zeusv1.LabelPackageVersion],
+			UPGRADE:   cmdutil.UpgradeSummary(&mw, mw.Status.Conditions),
 			AGE:       cmdutil.FormatAge(time.Since(mw.CreationTimestamp.Time)),
 		})
 	}

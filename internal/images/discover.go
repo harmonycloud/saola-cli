@@ -28,15 +28,19 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/harmonycloud/saola-cli/internal/packagevalidator"
+
 	"gopkg.in/yaml.v3"
 )
 
 var embeddedImageLineRE = regexp.MustCompile(`(?m)^\s*([A-Za-z0-9_.-]*[Ii]mage[A-Za-z0-9_.-]*)\s*:\s*["']?([^"'\s]+)["']?`)
 
 type packageYAMLFile struct {
-	Rel      string
-	Data     []byte
-	Document int
+	Rel        string
+	Data       []byte
+	Document   int
+	ConfigName string
+	References []string
 }
 
 // DiscoverPackageImages scans a package directory and returns logical image groups.
@@ -60,6 +64,7 @@ func DiscoverPackageImages(pkgDir string, repositories []string) (PackageMetadat
 
 	yamlFiles := make([]packageYAMLFile, 0, len(files))
 	configurations := map[string]packageYAMLFile{}
+	referenced := map[string]bool{}
 	for _, file := range files {
 		rel, relErr := filepath.Rel(pkgDir, file)
 		if relErr != nil {
@@ -78,17 +83,23 @@ func DiscoverPackageImages(pkgDir string, repositories []string) (PackageMetadat
 			return PackageMetadata{}, nil, splitErr
 		}
 		yamlFiles = append(yamlFiles, docs...)
-		if strings.HasPrefix(rel, "configurations/") {
-			for _, item := range docs {
-				if name := metadataName(item.Data); name != "" {
-					configurations[name] = item
-				}
+		for _, item := range docs {
+			if item.ConfigName != "" {
+				configurations[item.ConfigName] = item
+			}
+			for _, name := range item.References {
+				referenced[name] = true
 			}
 		}
 	}
 
 	groups := make(map[string]*ImageGroup)
 	for _, file := range yamlFiles {
+		// Render a referenced configuration only with the values supplied by its callers.
+		// 已引用的配置使用各基线传入的值，避免空参数再次渲染出虚假镜像。
+		if referenced[file.ConfigName] {
+			continue
+		}
 		defaults, globe, parseErr := templateDefaults(file.Data)
 		if parseErr != nil {
 			// Keep scanning with safe defaults; some package files contain non-K8s YAML fragments.
@@ -99,7 +110,9 @@ func DiscoverPackageImages(pkgDir string, repositories []string) (PackageMetadat
 			for _, repo := range repositories {
 				values := buildTemplateValues(meta, defaults, globe, version, repo)
 				appendCandidates(groups, repositories, scanYAMLImages(file.Data, file.Rel, version, repo, repositories, values))
-				appendCandidates(groups, repositories, scanReferencedConfigurationImages(file.Data, version, repo, repositories, values, configurations))
+				if len(file.References) > 0 {
+					appendCandidates(groups, repositories, scanReferencedConfigurationImages(file.Data, version, repo, repositories, values, configurations))
+				}
 			}
 		}
 	}
@@ -168,6 +181,15 @@ func yamlFiles(root string) ([]string, error) {
 			return nil
 		}
 		if entry.IsDir() {
+			if entry.Name() == "templates" {
+				_, err := os.Stat(filepath.Join(filepath.Dir(path), "Chart.yaml"))
+				if err == nil {
+					return fs.SkipDir
+				}
+				if !os.IsNotExist(err) {
+					return err
+				}
+			}
 			return nil
 		}
 		switch strings.ToLower(filepath.Ext(entry.Name())) {
@@ -199,11 +221,18 @@ func yamlDocuments(rel string, data []byte) ([]packageYAMLFile, error) {
 		if err != nil {
 			return nil, fmt.Errorf("encode %s document %d: %w", rel, docIndex, err)
 		}
-		docs = append(docs, packageYAMLFile{
-			Rel:      rel,
-			Data:     docData,
-			Document: docIndex,
-		})
+		item := packageYAMLFile{Rel: rel, Data: docData, Document: docIndex}
+		if strings.HasPrefix(rel, "configurations/") {
+			item.ConfigName = mappingScalar(mappingChild(&node, "metadata"), "name")
+		}
+		if refs := mappingChild(mappingChild(&node, "spec"), "configurations"); refs != nil && refs.Kind == yaml.SequenceNode {
+			for _, ref := range refs.Content {
+				if name := mappingScalar(ref, "name"); name != "" {
+					item.References = append(item.References, name)
+				}
+			}
+		}
+		docs = append(docs, item)
 	}
 	return docs, nil
 }
@@ -221,74 +250,30 @@ func emptyYAMLDocument(node *yaml.Node) bool {
 	return node.Kind == yaml.ScalarNode && node.Value == ""
 }
 
-func metadataName(data []byte) string {
-	decoder := yaml.NewDecoder(bytes.NewReader(data))
-	for {
-		var node yaml.Node
-		err := decoder.Decode(&node)
-		if err != nil {
-			break
-		}
-		metadata := mappingChild(&node, "metadata")
-		name := mappingChild(metadata, "name")
-		if name != nil && name.Kind == yaml.ScalarNode {
-			return name.Value
-		}
-	}
-	return ""
-}
-
-type configurationRef struct {
-	Name   string
-	Values map[string]any
-}
-
 func scanReferencedConfigurationImages(baselineData []byte, version, repo string, repositories []string, values templateValues, configurations map[string]packageYAMLFile) []ImageCandidate {
+	var baseline yaml.Node
+	if err := yaml.Unmarshal(baselineData, &baseline); err != nil {
+		return nil
+	}
+	spec := mappingChild(&baseline, "spec")
+	refs := mappingChild(spec, "configurations")
+	if refs == nil || refs.Kind != yaml.SequenceNode {
+		return nil
+	}
+	if params := mappingChild(spec, "parameters"); params != nil {
+		values.Parameters, _ = renderValuesNode(params, values).(map[string]any)
+	}
 	var candidates []ImageCandidate
-	for _, ref := range configurationRefs(baselineData, values) {
-		config, ok := configurations[ref.Name]
+	for _, ref := range refs.Content {
+		config, ok := configurations[mappingScalar(ref, "name")]
 		if !ok {
 			continue
 		}
-		configValues := values
-		configValues.Values = ref.Values
-		candidates = append(candidates, scanYAMLImages(config.Data, config.Rel, version, repo, repositories, configValues)...)
+		input := values
+		input.Values, _ = renderValuesNode(mappingChild(ref, "values"), values).(map[string]any)
+		candidates = append(candidates, scanYAMLImages(config.Data, config.Rel, version, repo, repositories, input)...)
 	}
 	return candidates
-}
-
-func configurationRefs(data []byte, values templateValues) []configurationRef {
-	var refs []configurationRef
-	decoder := yaml.NewDecoder(bytes.NewReader(data))
-	for {
-		var node yaml.Node
-		err := decoder.Decode(&node)
-		if err != nil {
-			break
-		}
-		spec := mappingChild(&node, "spec")
-		configs := mappingChild(spec, "configurations")
-		if configs == nil || configs.Kind != yaml.SequenceNode {
-			continue
-		}
-		for _, item := range configs.Content {
-			name := mappingScalar(item, "name")
-			if name == "" {
-				continue
-			}
-			ref := configurationRef{
-				Name:   name,
-				Values: map[string]any{},
-			}
-			if valuesNode := mappingChild(item, "values"); valuesNode != nil {
-				if rendered, ok := renderValuesNode(valuesNode, values).(map[string]any); ok {
-					ref.Values = rendered
-				}
-			}
-			refs = append(refs, ref)
-		}
-	}
-	return refs
 }
 
 func renderValuesNode(node *yaml.Node, values templateValues) any {
@@ -314,9 +299,24 @@ func renderValuesNode(node *yaml.Node, values templateValues) any {
 		}
 		return out
 	case yaml.ScalarNode:
+		if !strings.Contains(node.Value, "{{") {
+			var literal any
+			if err := node.Decode(&literal); err == nil {
+				return literal
+			}
+		}
 		rendered, err := renderImageTemplate(node.Value, values)
 		if err != nil {
 			return node.Value
+		}
+		// The rendered value can be a JSON expression or a quoted string bridge.
+		// 模板可能返回 JSON，也可能在表达式外用双引号保留字符串类型。
+		var decoded any
+		source := strings.TrimSpace(node.Value)
+		expression := strings.HasPrefix(source, "{{") && strings.HasSuffix(source, "}}")
+		quoted := strings.HasPrefix(source, "\"") && strings.HasSuffix(source, "\"")
+		if (expression || quoted) && json.Unmarshal([]byte(rendered), &decoded) == nil {
+			return decoded
 		}
 		return rendered
 	default:
@@ -356,6 +356,9 @@ func scanNodeImages(node *yaml.Node, file, path, version, repo string, repositor
 			if isImageField(key) {
 				candidates = append(candidates, candidatesFromScalar(value, file, nextPath, version, repo, repositories, values)...)
 			}
+			if key == "args" && value.Kind == yaml.SequenceNode {
+				candidates = append(candidates, argumentImages(value, file, nextPath, version, repo, repositories, values)...)
+			}
 			if key == "repository" {
 				candidates = append(candidates, repositoryTagCandidate(node, file, path, version, repo, repositories, values)...)
 			}
@@ -366,6 +369,26 @@ func scanNodeImages(node *yaml.Node, file, path, version, repo string, repositor
 			candidates = append(candidates, scanNodeImages(child, file, fmt.Sprintf("%s[%d]", path, i), version, repo, repositories, values)...)
 		}
 	case yaml.ScalarNode:
+		if path == "spec.template" && strings.Contains(node.Value, "{{") {
+			rendered, err := packagevalidator.RenderConfiguration(node.Value, values.Values, values.Globe, values.Necessary, values.Parameters)
+			if err == nil {
+				decoder := yaml.NewDecoder(strings.NewReader(rendered))
+				for {
+					var object yaml.Node
+					err = decoder.Decode(&object)
+					if err != nil {
+						break
+					}
+					if len(object.Content) == 1 && object.Content[0].Kind == yaml.MappingNode {
+						candidates = append(candidates, scanNodeImages(&object, file, path, version, repo, repositories, values)...)
+					}
+				}
+				if len(candidates) > 0 {
+					return candidates
+				}
+			}
+			// PreActions may provide values unavailable during an offline export.
+		}
 		if strings.Contains(node.Value, "image:") || strings.Contains(node.Value, "Image:") {
 			rendered, err := renderImageTemplate(node.Value, values)
 			if err == nil {
@@ -385,6 +408,27 @@ func scanNodeImages(node *yaml.Node, file, path, version, repo string, repositor
 				}
 			}
 		}
+	}
+	return candidates
+}
+
+// Some operators receive sidecar images as flags on their controller container.
+func argumentImages(args *yaml.Node, file, path, version, repo string, repositories []string, values templateValues) []ImageCandidate {
+	var candidates []ImageCandidate
+	for i := 0; i < len(args.Content); i++ {
+		flag, argument, inline := strings.Cut(args.Content[i].Value, "=")
+		if !strings.HasPrefix(flag, "--") || !(flag == "--image" || strings.HasSuffix(flag, "-image") || flag == "--prometheus-config-reloader") {
+			continue
+		}
+		if !inline {
+			if i+1 == len(args.Content) || strings.HasPrefix(args.Content[i+1].Value, "-") {
+				continue
+			}
+			i++
+			argument = args.Content[i].Value
+		}
+		value := yaml.Node{Kind: yaml.ScalarNode, Value: argument}
+		candidates = append(candidates, candidatesFromScalar(&value, file, fmt.Sprintf("%s[%d]", path, i), version, repo, repositories, values)...)
 	}
 	return candidates
 }
@@ -434,7 +478,13 @@ func repositoryTagCandidate(node *yaml.Node, file, path, version, repo string, r
 	if err != nil {
 		return nil
 	}
-	image := strings.TrimRight(cleanImage(repoText), "/") + ":" + cleanImage(tagText)
+	// A repository prefix with a separate image name is not a repository:tag pair.
+	// 独立的镜像名由模板选择版本，仓库前缀不能直接与 tag 拼接。
+	repository := strings.TrimRight(cleanImage(repoText), "/")
+	if repository == repo || mappingScalar(node, "image") != "" {
+		return nil
+	}
+	image := repository + ":" + cleanImage(tagText)
 	if !looksLikeImage(image) {
 		return nil
 	}
@@ -627,10 +677,13 @@ func looksLikeImage(value string) bool {
 	if strings.ContainsAny(value, " \t\n\r") {
 		return false
 	}
-	if strings.HasSuffix(value, "/") || strings.HasSuffix(value, ":") {
+	if strings.HasPrefix(value, "/") || strings.Contains(value, "//") || strings.HasSuffix(value, "/") || strings.HasSuffix(value, ":") {
 		return false
 	}
-	return strings.Contains(value, ":") || strings.Contains(value, "@sha256:")
+	// A registry port alone is not a tag. An image needs a nonempty last path component.
+	// 仓库端口不是镜像标签，最后一段必须含镜像名。
+	leaf := value[strings.LastIndexByte(value, '/')+1:]
+	return strings.IndexByte(leaf, ':') > 0 && !strings.HasPrefix(leaf, "@")
 }
 
 func hasRepository(image string) bool {

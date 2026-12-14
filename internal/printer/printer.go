@@ -41,6 +41,10 @@ const (
 	FormatName  Format = "name"
 )
 
+// IsStructured reports whether the format represents a full JSON or YAML document.
+// 判断输出是否为完整的 JSON 或 YAML 文档。
+func IsStructured(format string) bool { return format == "json" || format == "yaml" }
+
 // New returns a Printer for the given format string.
 // "wide" is treated as an alias for "table"; the wider column set is
 // determined by the caller passing a different row struct.

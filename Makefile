@@ -46,8 +46,9 @@ tidy:
 lint:
 	go vet ./...
 
-## test: run unit tests
+## test: run unit tests and check E2E cleanup without a cluster
 test:
+	bash hack/e2e-cleanup_test.sh
 	go test ./... -count=1
 
 ## test-e2e: run E2E tests (requires PKG_DIR, e.g., PKG_DIR=../dataservice-baseline/clickhouse make test-e2e)

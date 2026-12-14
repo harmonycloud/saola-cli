@@ -2,6 +2,8 @@
 
 **中文** | [English](saola-cli-usage_en.md)
 
+> 本指南适用于 Saola CLI v1.2.0。先用 `saola version` 核对构建。自动化依赖退出码时，请先阅读[如何判断实例升级结果](#如何判断实例升级结果)。
+
 ## 目录
 
 - [1. 概览](#1-概览)
@@ -18,6 +20,7 @@
 - [3. 命令参考](#3-命令参考)
   - [3.1 包管理（saola pkg）](#31-包管理saola-pkg)
   - [3.2 中间件实例管理](#32-中间件实例管理)
+    - [如何判断实例升级结果](#如何判断实例升级结果)
   - [3.3 Operator 管理](#33-operator-管理)
   - [3.4 Baseline 管理](#34-baseline-管理)
   - [3.5 Action 管理](#35-action-管理)
@@ -36,8 +39,8 @@
 - [6. 完整工作流示例](#6-完整工作流示例)
   - [6.1 从零开始的完整流程](#61-从零开始的完整流程)
   - [6.2 包生命周期](#62-包生命周期)
-  - [6.3 中间件实例生命周期](#63-中间件实例生命周期)
-  - [6.4 Operator 生命周期](#64-operator-生命周期)
+  - [6.3 先升级 MO 再升级 MID](#63-先升级-mo-再升级-mid)
+  - [6.4 清理测试实例](#64-清理测试实例)
   - [6.5 中间件包与镜像离线交付](#65-中间件包与镜像离线交付)
 - [7. 交互式创建详解](#7-交互式创建详解)
   - [7.1 交互流程](#71-交互流程)
@@ -85,11 +88,7 @@ saola-cli 是 OpenSaola 的命令行伴侣工具（CLI companion），用于管�
 | **OpenSaola** | Kubernetes Operator，监听 CRD 变化并 reconcile 中间件生命周期 | saola-cli 创建的 Secret / CR 由 OpenSaola 消费和处理 |
 | **dataservice-baseline** | 提供 40+ 中间件的 CUE/Go 模板、Baseline 定义、Action 模板 | saola-cli 打包的目录内容来源于 dataservice-baseline 构建产物 |
 
-数据流向：
-```
-dataservice-baseline (模板/Baseline) --> 本地包目录 --> saola-cli pack --> K8s Secret --> OpenSaola reconcile
-                                                        saola-cli create --> K8s Middleware/Operator CR --> OpenSaola reconcile
-```
+`saola build` 生成本地归档。`saola install` 或 `saola upgrade <目录>` 将包发布到集群。`saola create` 创建实例，后续由 OpenSaola 根据包定义协调资源。
 
 ### 1.4 安装与构建
 
@@ -119,28 +118,30 @@ make build
 saola 使用标准的 kubeconfig 加载规则：
 
 1. `--kubeconfig` flag 显式指定路径
-2. `$KUBECONFIG` 环境变量
+2. `$KUBECONFIG` 环境变量，可按操作系统的路径列表分隔符指定多份文件
 3. `~/.kube/config` 默认路径
 
 可通过 `--context` 指定使用的 kubeconfig context。
 
 ### 2.2 命名空间选项
 
-| Flag | 缩写 | 默认值 | 说明 |
-|------|------|--------|------|
-| `--namespace` | `-n` | 空（回退到 `$SAOLA_NAMESPACE`，再回退到 `default`） | 中间件资源所在的 Kubernetes 命名空间 |
-| `--pkg-namespace` | 无 | `middleware-operator` | 存放包 Secret 的命名空间 |
+| 操作 | 命名空间选择顺序 |
+|---|---|
+| MID、Action、MO 列表、`get all` | `-n` → `SAOLA_NAMESPACE` → 所选 context 的命名空间 → `default`。支持 `-A` 的列表命令可跨命名空间查询。 |
+| 按名称查询、描述、升级或删除 MO | `-n` → `SAOLA_NAMESPACE`。两者都未指定时会报错。 |
+| `create -f` | `-n` → 清单的 `metadata.namespace` → `SAOLA_NAMESPACE`。MID 还可回退到 context 和 `default`，MO 需要明确的命名空间。 |
+| 包 Secret | `--pkg-namespace` → `SAOLA_PKG_NAMESPACE` → `middleware-operator`。应与 OpenSaola 的数据命名空间一致。 |
 
-> 注意：OpenSaola 源码中 DataNamespace 默认值为 `default`，实际部署环境通常通过配置覆盖为 `middleware-operator`。确保 saola-cli 的 --pkg-namespace 与 OpenSaola 的配置一致。
+例如，实例在 `my-ns`、包在 `packages` 时，执行 `saola create -f middleware.yaml -n my-ns --pkg-namespace packages`。
 
 ### 2.3 输出格式（-o flag）
 
-大多数 `get` / `list` / `inspect` 命令支持 `-o` / `--output` 选项：
+以下是常见的 `-o` / `--output` 格式。用具体子命令的 `--help` 查看可选项。
 
 | 格式 | 说明 |
 |------|------|
 | `table` | 默认，对齐的表格输出 |
-| `wide` | 扩展表格，额外显示 LABELS 列 |
+| `wide` | 展开表格，例如 MID 和 MO 额外显示 LABELS |
 | `yaml` | 完整 YAML 格式输出 |
 | `json` | 缩进 JSON 格式输出 |
 | `name` | 仅输出 `type/name`，类似 `kubectl get -o name` |
@@ -232,7 +233,9 @@ saola package install . --dry-run
 
 **注意事项**:
 - 若同名 Secret 已存在，命令会报错并提示使用 `package upgrade`。
-- `--wait` 通过轮询 Secret 的 `enabled` label 判断安装是否完成。
+- 发布账号在 `--pkg-namespace` 指定的命名空间需要对 Secret 的 `get`、`list`、`create` 和 `patch` 权限。CLI 按组件和版本列出 Secret 元数据。发生并发冲突时，CLI 需要 `delete` 权限清理本次尚未启用的 Secret。
+- 每个组件版本对应一个 Secret 名称。首次发布可用 `--name` 指定名称，后续操作沿用该名称。若发布中断，用原目录、原名称运行 `saola package upgrade <pkg-dir> --wait 5m`；首次使用过 `--name` 时，重试时也传入相同值。
+- `--wait` 等待 `middleware.cn/enabled=true`，遇到安装错误时报告原因。包启用后，原有 MID 和 MO 仍需单独升级。
 - 安装失败时，Secret 上的 `installError` annotation 会包含错误信息。
 
 ---
@@ -275,7 +278,7 @@ saola package uninstall redis-v1 --wait 5m
 ```
 
 **注意事项**:
-- 卸载前必须先删除已部署的 Middleware / MiddlewareOperator。
+- 先确认没有 MID 或 MO 引用该包。升级时保留源归档，直到引用已迁移并确认无需依赖它回退。
 - `--wait` 的完成条件是包 Secret 被删除（NotFound）。
 - 若 OpenSaola 二次检查发现包仍被使用，会在 Secret 上写入 `middleware.cn/uninstallError` 并保留 finalizer；删除引用后，Operator 后续重试会继续清理。
 
@@ -285,7 +288,7 @@ saola package uninstall redis-v1 --wait 5m
 
 **语法**: `saola package upgrade <pkg-dir> [flags]`
 
-**说明**: 用本地目录的新内容替换包 Secret。由于 Immutable Secret 无法原地更新，命令会先删除旧 Secret 再以新数据重新创建。
+**说明**: 按包版本创建 Secret，由 Operator 切换当前启用的包。重复升级同名同内容的包会复用原 Secret；已禁用的包会重新请求启用。
 
 **参数/Flags**:
 
@@ -297,14 +300,18 @@ saola package uninstall redis-v1 --wait 5m
 
 **示例**:
 ```bash
-saola package upgrade ./my-redis
-saola package upgrade ./my-redis --name redis-custom
+# 使用默认名称发布，或以相同内容接续等待
 saola package upgrade ./my-redis --wait 5m
+
+# 仅当该版本最初指定了 redis-custom 时，改用下面这条命令
+saola package upgrade ./my-redis --name redis-custom --wait 5m
 ```
 
 **注意事项**:
-- 旧 Secret 不存在时，效果等同于全新安装。
-- 升级过程中存在短暂的 Secret 空窗期（删除-重建之间）。
+- 目标 Secret 不存在时会新建。若目标包已启用或正在安装，使用相同目录内容和包名可以继续等待。
+- 安装和升级共用组件版本的名称约束、发布权限和中断恢复方式，详见上方安装章节。
+- 同名 Secret 的包内容有变化时，命令报错并保留原包。请递增 `metadata.yaml` 的 `version` 并使用默认名称；自定义 `--name` 时为新版本选择新名称。
+- 目标有 `middleware.cn/installError`、正在删除或身份不符时，CLI 会拒绝复用。已修正的包内容应使用新版本。**v1.1.0 的同名升级会删除并重建目标 Secret**，使用该版时先核实目标名称，避免覆盖现有归档。
 
 ---
 
@@ -356,13 +363,51 @@ saola package list -o yaml
 
 **注意事项**:
 - 表格输出列：`NAME`、`COMPONENT`、`VERSION`、`ENABLED`、`CREATED`。
+- 包查询识别 `middleware.cn/project` 为 `opensaola` 或历史值 `zeus-operator` 的 Secret。按名称查询其他 Secret 会报错。
 - 无包时输出 "No packages found."。
 
 ---
 
 ### 3.2 中间件实例管理
 
-使用 `saola get middleware`、`saola describe middleware`、`saola upgrade middleware` 和 `saola delete middleware` 管理实例；资源类型可简写为 `mw`。创建使用 `saola create -f <file>`。
+使用 `saola get middleware`、`saola describe middleware`、`saola upgrade middleware` 和 `saola delete middleware` 管理实例；资源类型可简写为 `mw` 或 `mid`。创建使用 `saola create -f <file>`。
+
+#### 如何判断实例升级结果
+
+先看 `UPGRADE`，再对照 `VERSION` 和 `BASELINE` 核实目标。`STATE` 反映当前协调状态。下面是同一实例的三次查询，省略了命名空间、基线和时间列。
+
+```text
+NAME       STATE         VERSION   UPGRADE
+my-redis   Available     1.0.0     Failed
+my-redis   Unavailable   2.0.0     Retrying
+my-redis   Available     2.0.0     Succeeded
+```
+
+第一次尝试升级到 `1.1.0`，目标包安装被拒，旧版仍可用。之后改升 `2.0.0`，版本标签已变，资源写入暂时失败。故障解除后，原请求完成。
+
+| `UPGRADE` | 判断依据 | 下一步 |
+|---|---|---|
+| `InProgress` | 有 `middleware.cn/update` 请求，或正在发布，或 `Updating=Unknown` | 等待处理。新请求优先于历史结果。 |
+| `Retrying` | 已切包，`middleware.cn/pending-upgrade` 存在且当前代 `Updating=False` | 按 `message` 排障，保留发布记录。 |
+| `Failed` | 没有待处理标记，最近的 `Updating=False` | 核对失败目标和原因，修复后再提交。 |
+| `Succeeded` | 没有待处理标记，最近的 `Updating=True` | 验证目标基线、实际工作负载和原业务数据。 |
+| `-` | 没有待处理标记，也没有 `Updating` 条件 | 旧控制器可能未保留结果。核对实际目标。 |
+
+以下命令可读出失败的目标版本及原因。检查 MO 时把 `middleware my-redis` 换为 `operator my-redis-op`。
+
+```bash
+saola get middleware my-redis -n my-ns
+saola get middleware my-redis -n my-ns -o json |
+  jq -r '.status.conditions[]? | select(.type=="Updating") | [.status, .reason, .message] | @tsv'
+```
+
+**脚本怎样等待。** 不带 `--wait` 或使用 `--wait 0` 时，返回 0 只表示请求已提交或已复用。要等待目标发布，请传入时长，例如 `--wait 5m`。
+
+- CLI 跟踪原对象 UID，等待 `middleware.cn/update` 和 `middleware.cn/pending-upgrade` 都清除。成功时实际包版本及基线符合目标，`status.observedGeneration` 等于 `metadata.generation`，`status.state` 为 `Available`。重建、删除、目标被拒或等待超时会返回非零退出码。
+- 在途请求的版本和基线都相同时，可重复执行同一命令接续等待。超时只结束客户端等待。发布仍在重试时，CLI 会提示已观察到的失败原因。若原请求已结束，重新执行可能再次发起发布。
+- 排队时指定不同目标会被拒绝。仅剩待发布记录时，指定不同目标会收到警告，CLI 随后会提交新请求。排查时用 `get` 查看状态，避免无意切换目标。
+
+**版本兼容。** OpenSaola v1.6.0 可能缺少升级结果，Saola CLI v1.2.0 仍核对实际版本、基线和当前代状态。saola-cli v1.1.0 没有 `UPGRADE` 列，在旧版仍为 `Available` 时可能误报成功。依赖退出码的自动化应先更新 CLI。
 
 ---
 
@@ -393,7 +438,8 @@ saola create -f middleware.yaml -n production
 **注意事项**:
 - `spec.baseline` 为必填字段，用于定位匹配的包和 baseline。
 - 若已安装包中未找到匹配的 MiddlewareBaseline，命令会报错。
-- 创建后，若 `spec.operatorBaseline.name` 非空但对应的 MiddlewareOperator 不存在，会打印警告。
+- 自动补全时分别读取 `spec.operatorBaseline.name` 和 `spec.operatorBaseline.gvkName`，只补缺失值。例如，清单只指定 `gvkName: secondary` 时，CLI 从基线补齐名称并保留 `secondary`。
+- 创建后，CLI 在同一命名空间按 MO 的 `spec.baseline` 匹配 MID 的 `spec.operatorBaseline.name`。匹配的是基线名。找不到对应 MO 时会提示警告。
 - Middleware 不会自动创建 MiddlewareOperator，需独立创建。
 
 ---
@@ -422,7 +468,9 @@ saola get middleware -A -o json
 ```
 
 **注意事项**:
-- 表格输出列：`NAME`、`NAMESPACE`、`BASELINE`、`STATE`、`AGE`。
+- 表格输出列：`NAME`、`NAMESPACE`、`BASELINE`、`STATE`、`VERSION`、`UPGRADE`、`AGE`。
+- `VERSION` 是当前选中的包版本，`STATE` 和 `UPGRADE` 分别显示协调状态与升级结果。见[如何判断实例升级结果](#如何判断实例升级结果)。
+- 查看失败详情可用 `saola get middleware <name> -n <ns> -o yaml`，读取 `status.conditions` 中 `type: Updating` 的 `message`。
 - `wide` 格式额外显示 `LABELS` 列。
 - `name` 格式输出 `middleware/<name>`。
 
@@ -466,22 +514,21 @@ saola describe middleware my-redis -n production
 | 名称 | 缩写 | 类型 | 默认值 | 说明 |
 |------|------|------|--------|------|
 | `<name>` | - | 位置参数 | 必填 | Middleware 实例名称 |
-| `--to-version` | - | string | 必填 | 目标版本号 |
+| `--to-version` | - | string | 必填 | 目标包 `metadata.yaml` 的 `version`，不能为空 |
 | `--baseline` | - | string | 空（保持当前值） | 目标 baseline 名称 |
 | `--namespace` | `-n` | string | 空 | 目标命名空间 |
 | `--wait` | - | duration | `0`（不等待） | 等待升级完成的超时时间 |
 
 **示例**:
 ```bash
-saola upgrade middleware my-redis --to-version 7.2.1
-saola upgrade middleware my-redis --to-version 7.2.1 --baseline redis-standalone-v2
-saola upgrade mw my-redis --to-version 7.2.1 --wait 5m -n production
+saola upgrade middleware my-redis -n my-ns --to-version 2.0.0
+saola upgrade mw my-redis -n my-ns --to-version 2.0.0 --wait 5m
 ```
 
 **注意事项**:
-- 若上一次升级尚未完成（annotation 仍存在），命令会拒绝执行并报错。
-- `--wait` 通过每 3 秒轮询检查：`middleware.cn/update` annotation 消失且 `status.state == Available`。
-- 升级流程由 controller 执行：查找目标版本包 -> 切换 Spec.Baseline -> 更新 Labels -> 删除 annotation -> State: Updating -> Available。
+- 上例第二条命令可接续第一条仍在处理的请求。如果第一条已经结束，第二条可能再次触发发布。日常操作可直接执行带 `--wait` 的命令。
+- 切包只修改 MID 的 `spec.baseline`，省略 `--baseline` 时沿用当前基线名。实例中显式声明的 `necessary`、`parameters`、`operatorBaseline`、`preActions` 和 `configurations` 保留。升级包不会自动替换 `spec.necessary.version`。目标基线的默认值和渲染逻辑仍可能改变实际资源。
+- 等待、失败和旧版兼容见[如何判断实例升级结果](#如何判断实例升级结果)。
 
 ---
 
@@ -563,7 +610,9 @@ saola get operator -A -o yaml
 ```
 
 **注意事项**:
-- 表格输出列：`NAME`、`NAMESPACE`、`BASELINE`、`STATE`、`READY`、`RUNTIME`、`AGE`。
+- 表格输出列：`NAME`、`NAMESPACE`、`BASELINE`、`STATE`、`READY`、`RUNTIME`、`VERSION`、`UPGRADE`、`AGE`。
+- `READY` 和 `RUNTIME` 描述 MO 主 Deployment。`VERSION` 和 `UPGRADE` 描述包版本和发布结果。见[如何判断实例升级结果](#如何判断实例升级结果)。
+- 查看失败详情可用 `saola get operator <name> -n <ns> -o yaml`，读取 `status.conditions` 中 `type: Updating` 的 `message`。
 - `wide` 格式额外显示 `LABELS` 列。
 - 单个资源查询时 namespace 为必填项。
 
@@ -608,7 +657,7 @@ saola describe operator redis-operator -n my-ns
 | 名称 | 缩写 | 类型 | 默认值 | 说明 |
 |------|------|------|--------|------|
 | `<name>` | - | 位置参数 | 必填 | MiddlewareOperator 实例名称 |
-| `--to-version` | - | string | 必填 | 升级目标版本号 |
+| `--to-version` | - | string | 必填 | 目标包 `metadata.yaml` 的 `version`，不能为空 |
 | `--baseline` | - | string | 空（保留当前 Baseline） | 升级目标 Baseline 名称 |
 | `--namespace` | `-n` | string | 空（必填） | 目标命名空间 |
 | `--wait` | - | duration | `0`（不等待） | 等待升级完成的超时时间 |
@@ -617,15 +666,12 @@ saola describe operator redis-operator -n my-ns
 
 **示例**:
 ```bash
-saola upgrade operator redis-op --to-version 1.2.0 -n my-ns
-saola upgrade operator redis-op --to-version 1.2.0 --baseline redis-ha -n my-ns
-saola upgrade op redis-op --to-version 1.2.0 -n my-ns --wait 5m
+saola upgrade operator my-redis-op -n my-ns --to-version 2.0.0 --wait 5m
 ```
 
 **注意事项**:
-- 若 `middleware.cn/update` annotation 已存在，说明上一次升级尚未完成，命令会拒绝执行。
-- Controller 处理时保留 Globe 和 PreActions，清空其余 Spec，切换到新 Baseline。
-- `--wait` 通过每 2 秒轮询检查：annotation 消失且 `status.state == Available`；`StateUnavailable` 视为升级失败。
+- `--baseline` 使用目标 Operator 基线名。切包后，MO 选择该基线，保留 `globe` 和 `preActions`。会清除实例级 `deployment`、`permissionScope`、`permissions` 和 `configurations` 覆盖。升级前记录所需配置，核对目标基线，按需重新声明。
+- 等待 MO 主 Deployment 就绪后再升级原 MID。两类资源使用相同的等待和重试规则，见[如何判断实例升级结果](#如何判断实例升级结果)。
 
 ---
 
@@ -660,6 +706,8 @@ saola delete operator redis-operator -n my-ns --wait 2m
 使用 `saola get baseline [name] --package <package>` 查询 Baseline，资源类型可简写为 `bl`。
 
 按名称查询目前仅支持 `middleware` 和 `operator`；Action Baseline 使用 `saola get baseline --package <package> --kind action` 列表查询。
+
+CLI 逐文档读取 `baselines/` 和 `actions/` 下的 YAML，按文件路径和文档顺序识别 `middleware.cn/v1` 中的对应类型。文件创建和交互创建只查找已启用的包，并复用一次列表请求中的内容和标签。
 
 ---
 
@@ -781,7 +829,7 @@ saola describe action my-action-1234567890 -n my-namespace
 
 **语法**: `saola run <baseline> --middleware <name> [flags]`
 
-**说明**: 创建一个 MiddlewareAction CR，对指定 Middleware 实例触发一次性运维操作。Action 名称自动生成为 `<baseline>-<unix时间戳>` 以避免冲突。
+**说明**: 创建一个 MiddlewareAction CR，对指定 Middleware 实例触发一次性运维操作。API Server 以 baseline 名称为前缀生成唯一的 Action 名称。
 
 **参数/Flags**:
 
@@ -800,11 +848,13 @@ saola run redis-restore --middleware my-redis --params src=backup-001 --wait 5m
 ```
 
 **注意事项**:
-- `--params` 支持两种写法：
+- `--params` 支持完整 JSON 对象和键值对：
   - 多次指定：`--params key1=val1 --params key2=val2`
   - 逗号分隔：`--params k1=v1,k2=v2`
+  - 结构化值：`--params 'resource={"redis":{"replicas":5}}'`
+  - 完整 JSON，可保留布尔类型及字符串内的逗号：`--params '{"dryRun":true,"note":"a,b"}'`
 - 参数会被序列化为 JSON 存入 `spec.necessary` 字段。
-- `--wait` 通过每 2 秒轮询检查 `status.state`：`Available` 表示成功，`Unavailable` 表示失败。
+- API 服务器为每次操作生成独立的 Action 名。`--wait` 按创建结果中的名字轮询 `status.state`，`Available` 为成功，`Unavailable` 为失败。超时后用 `saola get action <实际名称> -n <命名空间>` 查询。重新执行 `run` 会创建新的操作。
 
 ---
 
@@ -855,9 +905,9 @@ saola run redis-restore --middleware my-redis --params src=backup-001 --wait 5m
 - **实例升级**：通过子命令路由
   - `saola upgrade middleware <name> --to-version <v> [--baseline <b>] [-n <ns>] [--wait <d>]`
   - `saola upgrade operator <name> --to-version <v> [--baseline <b>] [-n <ns>] [--wait <d>]`
-  - 别名：`mw`、`op`
+  - 别名：`mw`、`mid`、`op`
 
-当第一个参数不是已知子命令（`middleware`/`mw`/`operator`/`op`）时，自动走包升级路径。
+当第一个参数不是已知子命令（`middleware`/`mw`/`mid`/`operator`/`op`）时，自动走包升级路径。
 
 ---
 
@@ -871,7 +921,7 @@ saola run redis-restore --middleware my-redis --params src=backup-001 --wait 5m
 
 | 类型 | 别名 | 说明 |
 |------|------|------|
-| `middleware` | `mw` | 删除 Middleware 资源 |
+| `middleware` | `mw`, `mid` | 删除 Middleware 资源 |
 | `operator` | `op` | 删除 MiddlewareOperator 资源 |
 
 **额外 Flag**:
@@ -899,7 +949,7 @@ saola delete middleware my-redis --dry-run
 
 | 类型 | 别名 | 说明 |
 |------|------|------|
-| `middleware` | `mw` | Middleware 资源 |
+| `middleware` | `mw`, `mid` | Middleware 资源 |
 | `operator` | `op` | MiddlewareOperator 资源 |
 | `action` | `act` | MiddlewareAction 资源 |
 | `baseline` | `bl` | Baseline 资源（需 `--package`） |
@@ -921,7 +971,7 @@ saola get all -n my-ns
 **注意事项**:
 - `saola get package [name]` 只读取包 Secret 元数据；无 name 时列出包，可用 `--component` 和 `--version` 过滤。查看归档文件内容使用 `saola inspect <name>`。
 - `saola get baseline [name]`：有 name 时查询单个 Baseline，无 name 时列出包内 Baseline。
-- `saola get all` 按顺序输出 Middlewares、Operators、Actions，每类之间用分隔标题区分。
+- `saola get all` 的表格按类型分段。`-o json` 和 `-o yaml` 输出一个 `v1/List`，`-o name` 每行输出一个资源名，不含分段标题。
 
 ---
 
@@ -935,7 +985,7 @@ saola get all -n my-ns
 
 | 类型 | 别名 |
 |------|------|
-| `middleware` | `mw` |
+| `middleware` | `mw`, `mid` |
 | `operator` | `op` |
 | `action` | `act` |
 
@@ -986,7 +1036,9 @@ saola create -f operator.yaml -n production
 saola create -f middleware.yaml --dry-run
 ```
 
-文件模式的 `create --dry-run` 只读取 YAML 并打印 kind/name，不执行服务端校验或包与 Baseline 匹配。
+每个文件只接受一个资源。用 `---` 分隔多个资源时，命令会在写入集群前报错。空文档和纯注释文档可以保留。这条限制适用于 `create -f`。包内的基线文件可以有多个 YAML 文档。
+
+`--dry-run` 必须搭配 `-f`。CLI 在本地校验资源类型、API 版本和 Kubernetes 名称，然后打印资源类型及名称。历史清单省略 `apiVersion` 时使用 `middleware.cn/v1`。填写 `metadata.name` 或 `metadata.generateName` 均可。使用后者时，预演显示前缀，实际创建返回集群生成的名称。服务端字段校验及包、Baseline 匹配在实际创建时执行。
 
 ---
 
@@ -1062,7 +1114,7 @@ saola images export ./redis \
   -o redis-images.tar
 ```
 
-成功后同时交付 `redis-images.tar` 和 `redis-images.tar.lock.json`。锁定清单保存导入所需的镜像名称；重命名或单独存放时，使用 `--lock-file` 指定对应清单。
+成功后同时交付 `redis-images.tar` 和 `redis-images.tar.lock.json`。锁定清单保存导入所需的镜像名称；重命名或单独存放时，使用 `--lock-file` 指定对应清单。导入和预演都会核对锁定清单与归档索引的镜像集合，有差异时会列出缺项并在推送前退出。
 
 在能够访问目标仓库的机器上安装 `skopeo`，复制上述两个文件，然后执行：
 
@@ -1127,9 +1179,13 @@ docker load -i redis-multi.tar
 | `--platform` | `all` | 导入平台，如 `linux/amd64` |
 | `--multi-arch` | `true` | 推送时保留多架构清单 |
 | `--insecure` | `false` | 跳过目标仓库 TLS 校验 |
-| `--dry-run` | `false` | 从已有归档及锁定清单列出目标镜像，不推送 |
+| `--dry-run` | `false` | 核对锁定清单和归档索引，列出目标镜像，不推送 |
+
+导入使用 `skopeo` 格式的归档和配套的 `.lock.json`。正式导入会在推送第一个镜像前比对锁定清单与 `images/index.json` 的标签集合。若有缺项或多余标签，请使用同一次导出的两个文件。预览通过只说明索引匹配，仍需在目标仓库验证实际镜像。
 
 #### 镜像发现范围
+
+已引用的配置使用各基线传入的参数渲染。镜像名与仓库前缀分开填写时，CLI 依据模板选择镜像版本，过滤缺少名称或含空路径段的候选。指定单一平台时，若首个候选仓库缺少所需架构，CLI 会尝试后续仓库。
 
 当前发现逻辑基于 `metadata.app.version` 和 necessary 参数默认值渲染包内容，不能穷举非默认条件分支，也没有 `--set` / `--values` 参数。离线交付前需另外盘点可选功能、条件分支、升级任务和 CRD 默认镜像；`--dry-run` 输出不等于所有场景的完整镜像清单。
 
@@ -1137,7 +1193,7 @@ docker load -i redis-multi.tar
 
 ### 3.8 本地包校验
 
-`saola validate <pkg-dir>`（等价于 `saola package validate`）检查 `metadata.yaml`、YAML 文档、OpenSaola CR 结构和 MiddlewareConfiguration 模板渲染结果，不连接集群。校验失败返回非零退出码；通过时输出文件、文档和已渲染模板的统计。
+`saola validate <pkg-dir>`（等价于 `saola package validate`）检查 `metadata.yaml`、YAML 文档、OpenSaola CR 结构和 MiddlewareConfiguration 模板渲染结果，不连接集群。CLI 用各个基线的表单样例先展开 parameters，再展开它引用的 Configuration values。校验失败返回非零退出码。通过时输出文件、文档和配置模板数。缺少实例输入或依赖 PreAction 写入的值会列在 `deferred` 中，便于部署时复验。
 
 ```bash
 saola validate ./redis
@@ -1211,28 +1267,12 @@ description: "Redis package"     # 包描述
 
 包通过 Secret 上的 Labels 和 Annotations 管理状态：
 
-```
-[安装请求]
-    |
-    v
-Secret 创建 (enabled=false, install=true)
-    |
-    v (OpenSaola 处理)
-安装成功 → enabled=true, install annotation 移除
-安装失败 → enabled=false, installError annotation 设置
-    |
-[卸载请求]
-    |
-    v
-CLI 检查 Middleware / MiddlewareOperator 引用
-    |
-    v
-添加 package-secret-cleanup finalizer 并删除 Secret
-    |
-    v (Secret Terminating，OpenSaola 二次检查并处理)
-无引用 → 清理包资源 → 删除 MiddlewarePackage → 移除 finalizer → Secret 删除
-仍被引用 → 写入 uninstallError，保留 finalizer
-```
+| 阶段 | 观察结果 | 处理方式 |
+|---|---|---|
+| 暂存 | 不可变 Secret 带 `middleware.cn/project=saola-cli-staging`，尚无安装请求 | CLI 检查同组件同版本的名称冲突。中断后用原名称和原内容执行 `saola upgrade <目录>`。 |
+| 激活 | CLI 将项目标签改为 `opensaola`，写入 `middleware.cn/install=true` | 控制器安装后将 `middleware.cn/enabled` 置为 `true`。安装被拒时查看 `middleware.cn/installError`。 |
+| 切换 | 新包启用、旧包停用，两个版本的归档仍在 | 单独升级 MO、MID。停用包仍可被原实例引用。 |
+| 卸载 | CLI 检查实例引用，添加清理 finalizer 并请求删除 Secret | 控制器再次检查引用，清理成功后释放 finalizer。若仍有引用，查看 `middleware.cn/uninstallError`。 |
 
 ---
 
@@ -1240,7 +1280,7 @@ CLI 检查 Middleware / MiddlewareOperator 引用
 
 ### 5.1 包安装后生成的 Secret
 
-`saola install` / `saola package install` 创建的 Secret 结构如下：
+以下是 CLI 在暂存结束后提交安装请求时的 Secret 示例。安装成功后，控制器会更新启用标签并清除安装请求。
 
 ```yaml
 apiVersion: v1
@@ -1249,7 +1289,7 @@ metadata:
   name: <name>-<version>         # 默认，可通过 --name 覆盖
   namespace: middleware-operator  # pkg-namespace
   labels:
-    middleware.cn/project: OpenSaola
+    middleware.cn/project: opensaola
     middleware.cn/component: <metadata.name>
     middleware.cn/packageversion: <metadata.version>
     middleware.cn/packagename: <secret-name>
@@ -1267,7 +1307,7 @@ data:
 
 | Label Key | 值 | 说明 |
 |-----------|------|------|
-| `middleware.cn/project` | `OpenSaola` | 标识该 Secret 属于 OpenSaola 系统 |
+| `middleware.cn/project` | `opensaola` | 新发布包使用此值。查询也兼容 `zeus-operator` |
 | `middleware.cn/component` | `<metadata.name>` | 中间件组件名称（如 `redis`） |
 | `middleware.cn/packageversion` | `<metadata.version>` | 包版本号 |
 | `middleware.cn/packagename` | `<secret-name>` | 包 Secret 名称 |
@@ -1294,7 +1334,7 @@ data:
 |-----|------|
 | `package`（`packages.Release` 常量，值为 `"package"`） | zstd 压缩的 TAR 归档字节内容 |
 
-Secret 标记为 `immutable: true`，因此升级时必须删除后重建。
+`immutable: true` 保护已发布的归档内容。新版本使用独立的包 Secret，同名同内容的包可复用已有 Secret。
 
 ---
 
@@ -1302,89 +1342,75 @@ Secret 标记为 `immutable: true`，因此升级时必须删除后重建。
 
 ### 6.1 从零开始的完整流程
 
+以下示例使用已安装 OpenSaola 的测试集群。准备好命名空间 `my-ns` 和两个实例清单。示例包的 `metadata.yaml` 中，`name` 为 `redis`，`version` 从 `1.0.0` 升到 `2.0.0`。用实际包版本和资源名替换示例值。
+
 ```bash
-# 1. 构建包（离线场景可选）
-saola build ./my-redis-pkg --output ./dist/redis-1.0.0.pkg
-
-# 2. 安装包到集群
+saola validate ./my-redis-pkg
 saola install ./my-redis-pkg --wait 5m
-
-# 3. 查看已安装的包
-saola get package
-
-# 4. 查看包中的 baseline
 saola get baseline --package redis-1.0.0
+saola get baseline --package redis-1.0.0 --kind operator
+```
 
-# 5. 创建 MiddlewareOperator（若需要）
+如果实例需要 Operator，先创建 MO 并确认主 Deployment 就绪。MID 的 `spec.operatorBaseline.name` 应匹配 MO 的 `spec.baseline`。无需 Operator 的实例跳过下文的 MO 操作。
+
+```bash
 saola create -f operator.yaml -n my-ns
+saola get operator my-redis-op -n my-ns
+```
 
-# 6. 创建 Middleware 实例
+创建 MID，确认服务可读写，记录一条升级后可以校验的数据。
+
+```bash
 saola create -f middleware.yaml -n my-ns
-# 或使用交互式模式
-saola create
-
-# 7. 查看资源状态
 saola get all -n my-ns
-
-# 8. 查看详情
 saola describe middleware my-redis -n my-ns
 ```
 
 ### 6.2 包生命周期
 
+检查目标包并发布。包的 `--wait` 到启用为止。此时实例仍可能使用 `1.0.0`，保留旧包。
+
 ```bash
-# 安装
-saola install ./redis-pkg --wait 5m
-
-# 查看
-saola get package
-saola inspect redis-1.0.0
-
-# 升级
+saola validate ./redis-pkg-v2
 saola upgrade ./redis-pkg-v2 --wait 5m
-
-# 卸载
-saola uninstall redis-1.0.0 --wait 5m
+saola get package redis-2.0.0
+saola get baseline --package redis-2.0.0 --kind operator
+saola get baseline --package redis-2.0.0
 ```
 
-### 6.3 中间件实例生命周期
+### 6.3 先升级 MO 再升级 MID
+
+本例两个版本使用相同的基线名。若基线更名，核对兼容性后用 `--baseline` 指定目标。先确认新 Operator 支持现有实例，再升级 MO。
 
 ```bash
-# 创建
-saola create -f middleware.yaml -n production
-
-# 查看状态
-saola get middleware -n production
-saola describe middleware my-redis -n production
-
-# 版本升级
-saola upgrade middleware my-redis --to-version 2.0.0 -n production --wait 5m
-
-# 执行运维操作
-saola run redis-backup --middleware my-redis -n production --wait 5m
-
-# 删除
-saola delete middleware my-redis -n production --wait 2m
+saola upgrade operator my-redis-op -n my-ns --to-version 2.0.0 --wait 5m
+saola get operator my-redis-op -n my-ns
 ```
 
-### 6.4 Operator 生命周期
+确认 MO 升级成功且主 Deployment 已就绪，再升级 MID。
 
 ```bash
-# 创建
-saola create -f operator.yaml -n production
-
-# 查看状态
-saola get operator -n production
-saola describe operator redis-operator -n production
-
-# 升级
-saola upgrade operator redis-operator --to-version 2.0.0 -n production --wait 5m
-
-# 删除
-saola delete operator redis-operator -n production --wait 2m
+saola upgrade middleware my-redis -n my-ns --to-version 2.0.0 --wait 5m
+saola get middleware my-redis -n my-ns
 ```
 
----
+按[如何判断实例升级结果](#如何判断实例升级结果)核对 `UPGRADE`、`VERSION` 和 `BASELINE`。再检查工作负载与服务端点，读回升级前写入的数据。若升级失败，先查 `Updating.message`，保留源归档。
+
+### 6.4 清理测试实例
+
+**仅在结束测试并确认数据可以删除时执行。** 先删除测试 MID。
+
+```bash
+saola delete middleware my-redis -n my-ns --wait 2m
+```
+
+确认其受管资源已清理，且没有其他实例依赖该 Operator，再删除测试 MO。
+
+```bash
+saola delete operator my-redis-op -n my-ns --wait 2m
+```
+
+卸载包前，用 `saola get middleware -A` 和 `saola get operator -A` 核对所有命名空间的引用。确认没有实例仍依赖旧包且已无需用它回退后，才可执行 `saola uninstall redis-1.0.0 --wait 5m`。
 
 ### 6.5 中间件包与镜像离线交付
 
@@ -1472,9 +1498,11 @@ saola get all -n my-ns
 | 类型 | 表单组件 | 验证规则 |
 |------|----------|----------|
 | `string` | 文本输入框 | `required` 校验、`pattern` 正则校验 |
-| `int` | 文本输入框 | 整数校验、`min`/`max` 范围校验 |
+| `int`、`integer` | 文本输入框 | 校验整数及上下限，写入整数 |
+| `number` | 文本输入框 | 校验有限数值及上下限，写入数值 |
+| `bool`、`boolean` | 下拉选择框 | 选择 `true` 或 `false`，写入布尔值 |
 | `password` | 密码输入框（隐藏输入） | `required` 校验、多条 `patterns` 正则校验 |
-| `enum` | 下拉选择框 | 选项来自 `options` 字段（逗号分隔） |
+| `enum` | 下拉选择框 | 支持逗号分隔字符串和字符串数组 |
 | `version` | 下拉选择框 / 文本输入框 | 选项来自包 metadata 的 `app.version` 列表；无列表时回退为文本输入 |
 | `storageClass` | 下拉选择框 / 文本输入框 | 选项来自集群的 StorageClass 列表；无法获取时回退为文本输入 |
 
@@ -1489,17 +1517,19 @@ saola get all -n my-ns
 | `description` | string | 补充说明 |
 | `placeholder` | string | 空输入框的提示文本 |
 | `pattern` | string | 正则验证（string 类型使用） |
-| `min` | float64 | 数值下界（int 类型使用） |
-| `max` | float64 | 数值上界（int 类型使用） |
-| `options` | string | 逗号分隔的允许值列表（enum 类型使用） |
+| `min` | 数值或数字字符串 | 数值字段的下界（含） |
+| `max` | 数值或数字字符串 | 数值字段的上界（含） |
+| `options` | 字符串或字符串数组 | 枚举选项，例如 `"ClusterIP,NodePort"` 或 `["ClusterIP","NodePort"]` |
 | `patterns` | []PatternRule | 多条验证规则（password 类型使用） |
 
 ### 7.3 参数验证
 
 - **必填校验**：`required=true` 的字段不允许空白输入。
 - **正则校验**：`pattern` 或 `patterns` 中定义的正则表达式用于输入验证，不匹配时显示描述信息。
-- **范围校验**：`int` 类型支持 `min` 和 `max`，超出范围时提示最小/最大值。
+- **范围校验**：整数和数值均支持 `min` 和 `max`，包括值为零的边界。
 - **枚举校验**：`enum` 类型仅允许从 `options` 中选择。
+
+如果基线在 `spec.necessary.repository` 声明普通字符串，表单会将该值作为镜像仓库默认值。声明为空字符串时，需要输入部署环境可用的仓库前缀，例如 `registry.example.com/middleware`。
 
 **值收集与嵌套**：
 
@@ -1517,28 +1547,24 @@ saola get all -n my-ns
 
 ### 8.1 Table 格式
 
-默认输出格式。使用 `text/tabwriter` 实现对齐的表格。支持三种输入数据类型：
-
-- `[][]string`：首行为表头，后续为数据行
-- `[]map[string]string`：key 作为列名
-- 任意 struct 切片：导出字段名作为列名（大写），值通过 `fmt.Sprint` 格式化
-
-`wide` 格式是 `table` 的变体，调用方传入包含额外字段（如 LABELS）的行结构体。
+表格默认显示 MID 和 MO 的 `STATE`、`VERSION`、`UPGRADE` 等列。MO 的 `READY` 和 `RUNTIME` 只反映主 Deployment。用 `-o wide` 展开标签。状态列的含义见[如何判断实例升级结果](#如何判断实例升级结果)。
 
 ### 8.2 JSON 格式
 
-使用 `encoding/json` 的 `Encoder`，缩进 2 空格。
+`get middleware`、`get operator` 和 `get action` 按名称查询时返回单个对象，保留 API 服务器返回的扩展字段。`get all -o json` 返回一个 `apiVersion: v1`、`kind: List` 的对象。下面从 `.items[]` 逐项提取资源类型、命名空间和名称。
+
+```bash
+saola get all -n my-ns -o json |
+  jq -r '.items[] | [.kind, .metadata.namespace, .metadata.name] | @tsv'
+```
 
 ### 8.3 YAML 格式
 
-使用 `gopkg.in/yaml.v3` 的 `Encoder`，缩进 2 空格。
+用 `saola get operator my-redis-op -n my-ns -o yaml` 查看单个 MO 的完整状态。`get all -o yaml` 输出同样的 `List` 结构。`create -f` 每次只接受一个 MID 或 MO 清单。
 
 ### 8.4 Name 格式
 
-输出 `type/name` 格式，每行一条。类似 `kubectl get -o name`。
-
-- 通过 NamePrinter 实现，需要调用方设置 `ResourceType` 字段。
-- 支持通过反射从 struct 中提取 `Name` 或 `NAME` 字段，也支持嵌入的 `ObjectMeta.Name`。
+`saola get all -n my-ns -o name` 每行输出一个 `type/name`，省略分组标题。跨命名空间查询如需区分同名对象，使用上面的 JSON 示例并将 `-n my-ns` 换成 `-A`。
 
 ---
 
@@ -1554,7 +1580,7 @@ saola-cli 当前不使用独立配置文件。所有配置通过命令行 flag �
 |------|----------------------|--------|
 | `Kubeconfig` | `--kubeconfig` -> `$KUBECONFIG` | 空（使用 `~/.kube/config`） |
 | `Context` | `--context` | 空（使用 kubeconfig 默认 context） |
-| `Namespace` | `--namespace` -> `$SAOLA_NAMESPACE` | 空（命令层面回退到 `default`） |
+| `Namespace` | `--namespace` → 清单命名空间（仅 `create -f`）→ `SAOLA_NAMESPACE` | 按名称操作 MO 需要显式指定，详见 [2.2 命名空间选项](#22-命名空间选项) |
 | `PkgNamespace` | `--pkg-namespace` -> `$SAOLA_PKG_NAMESPACE` | `middleware-operator` |
 | `LogLevel` | `--log-level` | `info` |
 | `NoColor` | `--no-color` | `false` |
@@ -1590,48 +1616,10 @@ saola-cli 在 Kubernetes 集群中创建以下资源，由 OpenSaola 消费：
 
 ### 10.3 完整数据流图
 
-```
-+------------------------+
-| dataservice-baseline   |
-| (CUE/Go 模板、         |
-|  Baseline 定义)        |
-+----------+-------------+
-           |
-           | 构建产出
-           v
-+----------+-------------+
-| 本地包目录              |
-| metadata.yaml          |
-| baselines/             |
-| configurations/        |
-| actions/               |
-| crds/                  |
-+----------+-------------+
-           |
-           | saola build / install
-           v
-+----------+-------------+
-| K8s Secret             |
-| (zstd TAR in data)     |  <--- pkg-namespace (middleware-operator)
-| Labels + Annotations   |
-+----------+-------------+
-           |
-           | OpenSaola Watch
-           v
-+----------+-------------+
-| OpenSaola          |
-| Package Service        |
-| (解压、解析、缓存)      |
-+----------+-------------+
-           |
-           | saola create / middleware create / operator create
-           v
-+----------+---+---+-----+
-| Middleware   | MiddlewareOperator  | MiddlewareAction  |
-| CR           | CR                  | CR                |
-+--------------+-----+---------+----+-------------------+
-                     |         |        |
-                     v         v        v
-              OpenSaola Reconcile Controllers
-              (部署底层资源、状态管理、升级、删除)
+```text
+包目录 ── saola build ──→ 本地 .pkg 归档
+包目录 ── saola install / upgrade ──→ 包 Secret ──→ OpenSaola 启用包
+实例清单 ── saola create ──→ MO / MID ──→ 控制器部署资源
+saola upgrade operator / middleware ──→ 更新实例请求 ──→ Updating
+saola run ──→ MiddlewareAction ──→ 操作结果
 ```

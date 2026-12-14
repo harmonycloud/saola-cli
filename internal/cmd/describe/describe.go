@@ -39,14 +39,14 @@ func NewCmdDescribe(cfg *config.Config) *cobra.Command {
 			`按资源类型和名称显示集群中资源的完整详情，包含 spec、status 和 conditions。
 
 支持的资源类型：
-  middleware  (别名: mw)   — 显示 Middleware 详情
+  middleware  (别名: mw, mid)   — 显示 Middleware 详情
   operator    (别名: op)   — 显示 MiddlewareOperator 详情
   action      (别名: act)  — 显示 MiddlewareAction 详情`,
 			`Show full details of a resource in the cluster by type and name,
 including spec, status and conditions.
 
 Supported resource types:
-  middleware  (alias: mw)   — Describe a Middleware resource
+  middleware  (aliases: mw, mid)   — Describe a Middleware resource
   operator    (alias: op)   — Describe a MiddlewareOperator resource
   action      (alias: act)  — Describe a MiddlewareAction resource`,
 		),
@@ -69,7 +69,7 @@ func newDescribeMiddleware(cfg *config.Config) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:     "middleware <name>",
-		Aliases: []string{"mw"},
+		Aliases: []string{"mw", "mid"},
 		Short:   lang.T("显示 Middleware 资源的详细信息", "Show detailed information about a Middleware resource"),
 		Long: lang.T(
 			`获取单个 Middleware 资源并以可读格式输出其 spec、status 和 conditions。`,

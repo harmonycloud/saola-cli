@@ -7,7 +7,7 @@
 ## 1. 单元测试
 
 ```bash
-# 运行所有单元测试
+# 运行 Go 测试和 E2E 清理回归
 make test
 
 # 运行指定包的测试（带详细输出）
@@ -17,7 +17,7 @@ go test ./internal/printer/... -v
 go test ./internal/lang/... -v
 ```
 
-### 包覆盖率矩阵
+### 各包的测试范围
 
 | 包 | 有测试 | 说明 |
 |---|--------|------|
@@ -51,7 +51,12 @@ go test ./internal/lang/... -v
 | `internal/cmd/resource` | 是 | 资源命令 |
 | `internal/cmd/run` | 是 | 运行命令 |
 | `internal/cmd/version` | 是 | 版本命令 |
-| `cmd/saola` | 否 | 主入口 |
+| `internal/cmd/disable` | 是 | 禁用包 |
+| `internal/cmd/images` | 是 | 镜像命令 |
+| `internal/images` | 是 | 镜像发现与导出 |
+| `internal/packagevalidator` | 是 | 本地包校验 |
+| `internal/cmd/validate` | 否 | 命令封装，校验逻辑在 internal/cmd/pkgcmd 中测试 |
+| `cmd/saola` | 是 | 命令退出码、升级等待及表格输出 |
 
 ## 2. 构建
 
@@ -63,206 +68,65 @@ make build
 ./bin/saola version
 ```
 
-预期输出：
+构建结果中包含以下版本信息。
 
 ```
-Version: v0.1.0
+Version: <git-describe>
 Git Commit: <commit-hash>
 Build Date: <timestamp>
 ```
 
-## 3. E2E 测试流程
+## 3. 在独立集群中运行 E2E
 
-### 自动重建 Operator
-
-E2E 脚本可以在运行测试之前自动重新构建和重新部署 opensaola operator。将 `OPENSAOLA_DIR` 设置为 opensaola 项目路径：
+`make test` 使用回环地址上的模拟 Kubernetes API 和临时命令替身，可离线检查 CLI 退出码、升级等待、`UPGRADE` 列、Action 自动命名后的等待和脚本清理行为。以下命令可以单独运行这些检查。
 
 ```bash
-OPENSAOLA_DIR=../opensaola PKG_DIR=../dataservice-baseline/clickhouse ./scripts/e2e-test.sh
+go test ./cmd/saola -count=1 -v
+go test ./internal/cmd/action -run '^TestActionRunWait$' -count=1 -v
+bash hack/e2e-cleanup_test.sh
 ```
 
-如果未设置 `OPENSAOLA_DIR` 或目录不存在，脚本将跳过 operator 重建，假设其已部署。
-
-环境变量：
-| 变量 | 默认值 | 说明 |
-|------|--------|------|
-| `OPENSAOLA_DIR` | `../opensaola` | opensaola 项目路径（用于自动重建） |
-| `OPERATOR_IMG` | `opensaola:latest` | Operator 镜像标签 |
-| `PKG_DIR` | （必填） | 中间件包目录 |
-| `PKG_NS` | `middleware-operator` | 包命名空间 |
-| `NS` | `e2e-test` | 测试命名空间 |
-
-### 前置条件
-
-1. **部署 opensaola operator**：
-   ```bash
-   cd ../opensaola
-   make docker-build IMG=opensaola:test
-   make install
-   make deploy IMG=opensaola:test
-   kubectl wait --for=condition=available --timeout=120s deploy/opensaola-controller-manager -n opensaola-system
-   ```
-   详细说明请参见 [opensaola 测试指南](https://gitee.com/opensaola/opensaola/blob/master/docs/testing-guide_zh.md#构建和部署进行手动测试)。
-
-2. **中间件包目录**（例如 `../dataservice-baseline/clickhouse`）
-
-3. **kubectl** 已配置集群访问权限
-
-### 环境准备
+`make test-e2e` 会修改当前集群。请使用可丢弃的独立集群，核对 `kubectl` 的上下文，并确保 CLI 使用同一份 kubeconfig。准备好 Bash、kubectl、jq、已部署的 OpenSaola 和可供节点拉取的镜像。默认 ClickHouse 双分片双副本示例需要 `standard` 存储类和可访问的 ZooKeeper 服务 `zookeeper.zoo1ns`。
 
 ```bash
-SAOLA=./bin/saola
-PKG_DIR=/path/to/dataservice-baseline/clickhouse
-PKG_NS=middleware-operator
-NS=e2e-test
-
-# 构建 CLI
-make build
+kubectl config current-context
+kubectl get storageclass standard
+kubectl -n zoo1ns get service zookeeper
+PKG_DIR=../dataservice-baseline/clickhouse make test-e2e
 ```
 
-### 步骤 1：创建命名空间
+| 环境变量 | 默认行为 |
+|---|---|
+| `PKG_DIR` | 必填，指向与示例匹配的包目录 |
+| `SAOLA` | 构建并使用 `./bin/saola`，也可指定其他已编译的 CLI 路径 |
+| `OPENSAOLA_DIR` | 留空沿用现有控制器。指定源码目录后才会构建镜像、安装 CRD 并部署控制器 |
+| `OPERATOR_IMG` | 构建控制器时使用 `opensaola:latest`，需确保节点可以获取该镜像 |
+| `PKG_NS` / `NS` | 包放在 `middleware-operator`，实例放在 `e2e-test` |
+| `PKG_NAME` | 生成 `saola-e2e-<时间戳>-<进程号>`。若同名 Secret 已存在，脚本拒绝安装 |
+| `SAMPLES` | 从 `./docs/e2e-samples` 读取两个 ClickHouse 示例。指定空目录可只测包和命令输出 |
+| `EXPECTED_CH_PODS` | 默认至少 4 个 ClickHouse Pod |
 
-```bash
-kubectl create namespace $PKG_NS --dry-run=client -o yaml | kubectl apply -f -
-kubectl create namespace $NS --dry-run=client -o yaml | kubectl apply -f -
-```
+### 如何判断通过
 
-### 步骤 2：构建包
+1. 确认本次安装的包已启用，检查包内容及基线。脚本在内存中替换示例的命名空间和包标签，使用 `create` 创建 MO、MID。同名实例已存在时创建会失败。
+2. 检查 MO 的 Deployment 发布完成、MID 可用、ClickHouseInstallation 状态为 `Completed`，并在同一会话中用临时表验证 SQL 写入和读取。
+3. 对本次创建的 MO、MID 分别执行 `upgrade --to-version <当前包版本> --wait 5m`。检查实例 UID、包名、版本、当前 generation 的 `Updating=True` 和 `reason=UpdatingSuccess`，确认升级标记已清除。单包测试覆盖同版本重新发布。跨版本验证需要另备源包与目标包。
+4. 核对输出格式和预期失败的命令。退出时脚本依次核对 MID、MO、包 Secret 的 UID，只清理本次创建且身份匹配的对象。删除 MID 后须等待同名 ClickHouseInstallation 消失，再删除 MO，最后用 `saola uninstall --wait 5m` 卸载包。UID 改变、等待超时或清理失败时停止后续清理，保留原始错误并返回非零退出码。
 
-```bash
-$SAOLA build $PKG_DIR
-```
-
-### 步骤 3：安装包
-
-```bash
-$SAOLA install $PKG_DIR --pkg-namespace $PKG_NS
-```
-
-### 步骤 4：验证包安装
-
-```bash
-# 列出已安装的包
-$SAOLA get package --pkg-namespace $PKG_NS
-
-# 检查包内容
-$SAOLA inspect <pkg-name> --pkg-namespace $PKG_NS
-
-# 列出包中的 Baseline
-$SAOLA get baseline --package <pkg-name> --pkg-namespace $PKG_NS
-
-# 按类型过滤 Baseline
-$SAOLA get baseline --package <pkg-name> --kind operator --pkg-namespace $PKG_NS
-```
-
-将 `<pkg-name>` 替换为 `get package` 输出中的实际包名（例如 `clickhouse-0.25.5-1.0.0`）。
-
-### 步骤 5：安装 ClickHouse CRD
-
-```bash
-kubectl apply -f $PKG_DIR/crds/
-```
-
-### 步骤 6：创建 MiddlewareOperator
-
-```bash
-kubectl apply -f docs/e2e-samples/clickhouse-operator.yaml
-```
-
-### 步骤 7：验证 Operator
-
-```bash
-# 监视 Operator 状态
-kubectl get mo -n $NS -w
-
-# 通过 saola 列出 Operator
-$SAOLA get operator -n $NS
-
-# 查看 Operator 详情
-$SAOLA describe operator clickhouse-operator -n $NS
-
-# 验证 Operator Deployment 和 Pod
-kubectl get deploy -n $NS
-kubectl get pods -n $NS
-```
-
-等待 Operator 进入 `Running` 状态。
-
-### 步骤 8：创建 Middleware 实例
-
-```bash
-kubectl apply -f docs/e2e-samples/clickhouse-middleware.yaml
-```
-
-### 步骤 9：验证 Middleware
-
-```bash
-# 监视 Middleware 状态
-kubectl get mid -n $NS -w
-
-# 通过 saola 列出 Middleware
-$SAOLA get middleware -n $NS
-
-# 查看 Middleware 详情
-$SAOLA describe middleware my-clickhouse -n $NS
-
-# 验证 Pod 和 ClickHouseInstallation CR
-kubectl get pods -n $NS
-kubectl get chi -n $NS
-```
-
-等待 Middleware 进入 `Running` 状态。
-
-### 步骤 10：测试输出格式
-
-```bash
-# 聚合视图
-$SAOLA get all -n $NS
-
-# YAML 输出
-$SAOLA get middleware -n $NS -o yaml
-
-# JSON 输出
-$SAOLA get middleware -n $NS -o json
-
-# Wide 输出
-$SAOLA get operator -n $NS -o wide
-```
-
-### 步骤 11：删除生命周期
-
-```bash
-# 删除 Middleware
-$SAOLA delete middleware my-clickhouse -n $NS
-# 等待并验证
-sleep 30
-kubectl get mid -n $NS   # 应为空
-kubectl get pods -n $NS  # Middleware Pod 应已消失
-
-# 删除 Operator
-$SAOLA delete operator clickhouse-operator -n $NS
-sleep 15
-kubectl get mo -n $NS    # 应为空
-
-# 卸载包
-$SAOLA uninstall $PKG_NAME --pkg-namespace $PKG_NS --wait 5m
-kubectl get secret "$PKG_NAME" -n "$PKG_NS"  # 卸载完成后应为 NotFound
-
-# 删除测试命名空间
-kubectl delete namespace $NS
-```
+只有最后出现 `saola-cli E2E TEST PASSED` 且退出码为 0 才算通过。检查日志中的 `SKIP`，缺少示例时对应的实例步骤会跳过。命名空间、CRD、控制器和外部依赖会保留。安装中断且尚未记录 UID 时，按日志中的包名核对可能遗留的资源，避免手动删除其他测试的包。
 
 ## 4. CI 检查
 
-提交 PR 前请运行以下检查：
-
 ```bash
-make lint     # go vet 静态分析
-make test     # 单元测试
-make build    # 验证编译
+make lint
+make test
+bash hack/release-metadata_test.sh
+go test -race ./... -count=1
+golangci-lint run
+make build
 ```
 
-三个命令必须全部通过，零错误。
+CI 在无集群环境下执行清理回归和 Go 竞态检测。真实集群的 `make test-e2e` 需要单独运行。
 
 ## 5. 故障排查
 
@@ -271,5 +135,6 @@ make build    # 验证编译
 | `make build` 报缺少模块 | 依赖未拉取 | 先运行 `make tidy` |
 | `saola get package` 返回空 | 包未安装或命名空间不对 | 检查 `--pkg-namespace` 参数 |
 | Operator 卡在 `Pending` | CRD 未安装 | 运行 `kubectl apply -f $PKG_DIR/crds/` |
-| Middleware 卡在 `Pending` | Operator 未就绪 | 等待 Operator 进入 `Running` 状态 |
+| Middleware 卡在 `Pending` | Operator 未就绪 | 检查 MO 的 `Available` 状态和对应 Deployment 的发布进度 |
+| `Cleanup incomplete` | UID 改变、实例仍在删除或包仍被引用 | 核对脚本中的命名空间、实例、Operator 日志和包名，保留正在处理删除的 Operator |
 | `connection refused` 错误 | kubeconfig 未配置 | 检查 `KUBECONFIG` 环境变量或 `--kubeconfig` 参数 |

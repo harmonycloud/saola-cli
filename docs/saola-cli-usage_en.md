@@ -2,6 +2,8 @@
 
 [中文](saola-cli-usage.md) | **English**
 
+> This guide covers Saola CLI v1.2.0. Check the build with `saola version`. If automation relies on exit codes, start with [Check an instance upgrade](#check-an-instance-upgrade).
+
 ## Table of Contents
 
 - [1. Overview](#1-overview)
@@ -18,6 +20,7 @@
 - [3. Command Reference](#3-command-reference)
   - [3.1 Package Management (saola pkg)](#31-package-management-saola-pkg)
   - [3.2 Middleware Instance Management](#32-middleware-instance-management)
+    - [Check an instance upgrade](#check-an-instance-upgrade)
   - [3.3 Operator Management](#33-operator-management)
   - [3.4 Baseline Management](#34-baseline-management)
   - [3.5 Action Management](#35-action-management)
@@ -36,8 +39,8 @@
 - [6. Complete Workflow Examples](#6-complete-workflow-examples)
   - [6.1 Complete Flow from Scratch](#61-complete-flow-from-scratch)
   - [6.2 Package Lifecycle](#62-package-lifecycle)
-  - [6.3 Middleware Instance Lifecycle](#63-middleware-instance-lifecycle)
-  - [6.4 Operator Lifecycle](#64-operator-lifecycle)
+  - [6.3 Upgrade the MO then the MID](#63-upgrade-the-mo-then-the-mid)
+  - [6.4 Clean up test instances](#64-clean-up-test-instances)
   - [6.5 Offline Package and Image Delivery](#65-offline-package-and-image-delivery)
 - [7. Interactive Creation Details](#7-interactive-creation-details)
   - [7.1 Interactive Flow](#71-interactive-flow)
@@ -85,11 +88,7 @@ Project name: `saola-cli`, compiled binary name: `saola`.
 | **OpenSaola** | Kubernetes Operator that watches CRD changes and reconciles middleware lifecycle | Secrets / CRs created by saola-cli are consumed and processed by OpenSaola |
 | **dataservice-baseline** | Provides 40+ middleware CUE/Go templates, Baseline definitions, and Action templates | Package directory contents packaged by saola-cli originate from dataservice-baseline build artifacts |
 
-Data flow:
-```
-dataservice-baseline (templates/Baselines) --> local package dir --> saola-cli pack --> K8s Secret --> OpenSaola reconcile
-                                                                    saola-cli create --> K8s Middleware/Operator CR --> OpenSaola reconcile
-```
+`saola build` produces a local archive. `saola install` or `saola upgrade <directory>` publishes the package to the cluster. `saola create` creates instances that OpenSaola reconciles using package definitions.
 
 ### 1.4 Installation and Build
 
@@ -119,28 +118,30 @@ Version information is injected via `-ldflags` during build:
 saola uses standard kubeconfig loading rules:
 
 1. `--kubeconfig` flag to explicitly specify the path
-2. `$KUBECONFIG` environment variable
+2. `$KUBECONFIG` environment variable (a list of files separated by the OS path list separator)
 3. `~/.kube/config` default path
 
 Use `--context` to specify the kubeconfig context to use.
 
 ### 2.2 Namespace Options
 
-| Flag | Short | Default | Description |
-|------|-------|---------|-------------|
-| `--namespace` | `-n` | empty (falls back to `$SAOLA_NAMESPACE`, then to `default`) | Kubernetes namespace for middleware resources |
-| `--pkg-namespace` | - | `middleware-operator` | Namespace where package Secrets are stored |
+| Operation | Namespace precedence |
+|---|---|
+| MID and Action commands, MO lists, `get all` | `-n` → `SAOLA_NAMESPACE` → selected context namespace → `default`. Use `-A` for lists that support all namespaces. |
+| Get, describe, upgrade or delete an MO by name | `-n` → `SAOLA_NAMESPACE`. Omitting both is an error. |
+| `create -f` | `-n` → manifest `metadata.namespace` → `SAOLA_NAMESPACE`. MID can also fall back to the context and `default`. MO requires an explicit namespace. |
+| Package Secrets | `--pkg-namespace` → `SAOLA_PKG_NAMESPACE` → `middleware-operator`. Match the OpenSaola data namespace. |
 
-> Note: The DataNamespace default in OpenSaola source code is `default`, but production deployments typically override it to `middleware-operator` via configuration. Ensure saola-cli's --pkg-namespace matches the OpenSaola configuration.
+For an instance in `my-ns` and packages in `packages`, run `saola create -f middleware.yaml -n my-ns --pkg-namespace packages`.
 
 ### 2.3 Output Format (-o flag)
 
-Most `get` / `list` / `inspect` commands support the `-o` / `--output` option:
+Common `-o` / `--output` formats are listed below. Check the subcommand’s `--help` for supported formats.
 
 | Format | Description |
 |--------|-------------|
 | `table` | Default, aligned table output |
-| `wide` | Extended table with additional LABELS column |
+| `wide` | Extended table. MID and MO include an extra LABELS column. |
 | `yaml` | Full YAML format output |
 | `json` | Indented JSON format output |
 | `name` | Only outputs `type/name`, similar to `kubectl get -o name` |
@@ -232,7 +233,9 @@ saola package install . --dry-run
 
 **Notes**:
 - If a Secret with the same name already exists, the command will error and suggest using `package upgrade`.
-- `--wait` polls the Secret's `enabled` label to determine if installation is complete.
+- In the namespace selected by `--pkg-namespace`, the publishing account needs `get`, `list`, `create`, and `patch` on Secrets. The CLI lists Secret metadata by component and version. During a concurrent publication conflict, it needs `delete` to remove its unpublished Secret.
+- Each component version has one Secret name. Choose an optional `--name` on first publication and reuse it for that version. After an interrupted publication, run `saola package upgrade <pkg-dir> --wait 5m` with the original directory and the same `--name` if one was specified.
+- `--wait` waits for `middleware.cn/enabled=true` and reports installation errors. Upgrade existing MID and MO instances separately after activation.
 - On installation failure, the `installError` annotation on the Secret will contain the error message.
 
 ---
@@ -275,7 +278,7 @@ saola package uninstall redis-v1 --wait 5m
 ```
 
 **Notes**:
-- Deployed Middleware / MiddlewareOperator resources must be deleted before uninstalling the package.
+- Check that no MID or MO still references this package. Keep the source archive until all references have moved and rollback no longer needs it.
 - `--wait` completes only when the package Secret is deleted (NotFound).
 - If OpenSaola's second check finds that the package is still in use, it writes `middleware.cn/uninstallError` to the Secret and keeps the finalizer; after the references are deleted, a later operator retry continues cleanup.
 
@@ -285,7 +288,7 @@ saola package uninstall redis-v1 --wait 5m
 
 **Syntax**: `saola package upgrade <pkg-dir> [flags]`
 
-**Description**: Replace the package Secret with new content from the local directory. Since Immutable Secrets cannot be updated in place, the command deletes the old Secret first and recreates it with the new data.
+**Description**: Create a versioned Secret and let the operator activate the target package. Repeating an upgrade with identical files reuses the Secret and requests activation if it is disabled.
 
 **Arguments/Flags**:
 
@@ -297,14 +300,18 @@ saola package uninstall redis-v1 --wait 5m
 
 **Examples**:
 ```bash
-saola package upgrade ./my-redis
-saola package upgrade ./my-redis --name redis-custom
+# Publish under the default name or resume waiting with the same contents
 saola package upgrade ./my-redis --wait 5m
+
+# If this version was originally named redis-custom, use this command instead
+saola package upgrade ./my-redis --name redis-custom --wait 5m
 ```
 
 **Notes**:
-- If the old Secret does not exist, the effect is equivalent to a fresh install.
-- There is a brief window during upgrade when no Secret exists (between deletion and recreation).
+- The CLI creates a missing target Secret. For an active or installing package, reuse the original name and contents to continue waiting.
+- Installation and upgrade use the same per-version name, permissions, and recovery procedure described in the install section above.
+- If a Secret name already holds different contents, the upgrade fails and preserves the original package. Bump `version` in `metadata.yaml` and use the default name, or choose a new `--name` for the new version.
+- The CLI refuses to reuse a target with `middleware.cn/installError`, a pending deletion or an identity mismatch. Publish corrected contents under a new version. **v1.1.0 deletes and recreates an existing target Secret.** Check its name first to protect existing archives.
 
 ---
 
@@ -356,13 +363,51 @@ saola package list -o yaml
 
 **Notes**:
 - Table output columns: `NAME`, `COMPONENT`, `VERSION`, `ENABLED`, `CREATED`.
+- Package queries accept Secrets labeled `middleware.cn/project=opensaola` or `middleware.cn/project=zeus-operator`. Looking up a Secret with another project label returns an error.
 - When no packages are found, outputs "No packages found."
 
 ---
 
 ### 3.2 Middleware Instance Management
 
-Use `saola get middleware`, `saola describe middleware`, `saola upgrade middleware`, and `saola delete middleware`; the resource alias is `mw`. Create resources with `saola create -f <file>`.
+Use `saola get middleware`, `saola describe middleware`, `saola upgrade middleware`, and `saola delete middleware`; the resource aliases are `mw` and `mid`. Create resources with `saola create -f <file>`.
+
+#### Check an instance upgrade
+
+Read `UPGRADE` first, then compare `VERSION` and `BASELINE` with your target. `STATE` reports the current reconciliation state. These three snapshots of one instance omit namespace, baseline and age.
+
+```text
+NAME       STATE         VERSION   UPGRADE
+my-redis   Available     1.0.0     Failed
+my-redis   Unavailable   2.0.0     Retrying
+my-redis   Available     2.0.0     Succeeded
+```
+
+The first attempt targeted `1.1.0`. Installation was rejected while the old instance remained available. The next attempt selected `2.0.0` but a resource write failed. The original request completed after the problem was resolved.
+
+| `UPGRADE` | How the CLI decides | Next step |
+|---|---|---|
+| `InProgress` | A `middleware.cn/update` request exists, publication is in progress, or `Updating=Unknown` | Wait. A new request takes precedence over a retained result. |
+| `Retrying` | After the switch, `middleware.cn/pending-upgrade` remains and `Updating=False` for the current generation | Investigate `message` and keep the publication record intact. |
+| `Failed` | No pending markers and the latest `Updating=False` | Check which target failed and why. Fix the cause before resubmitting. |
+| `Succeeded` | No pending markers and the latest `Updating=True` | Verify the target baseline, workload and original data. |
+| `-` | No pending markers or `Updating` condition | Older controllers may omit the outcome. Check the actual target. |
+
+Read the failed target version and cause with the commands below. For an MO, replace `middleware my-redis` with `operator my-redis-op`.
+
+```bash
+saola get middleware my-redis -n my-ns
+saola get middleware my-redis -n my-ns -o json |
+  jq -r '.status.conditions[]? | select(.type=="Updating") | [.status, .reason, .message] | @tsv'
+```
+
+**Waiting in scripts.** Without `--wait`, or with `--wait 0`, exit 0 confirms submission or reuse only. Supply a duration such as `--wait 5m` to track publication.
+
+- The CLI follows the original UID and waits for both `middleware.cn/update` and `middleware.cn/pending-upgrade` to clear. Success requires the requested package version and baseline, `status.observedGeneration` equal to `metadata.generation` and `status.state=Available`. Replacement, deletion, rejection and timeout return a nonzero exit code.
+- Repeat the command with the same version and baseline to resume waiting for an outstanding request. A timeout ends only the client wait. The CLI reports observed failures while publication retries. Once the request has ended, running the command again can start another publication.
+- A different target is rejected while a request is queued. With only a pending publication record, the CLI warns and submits the new target. Use `get` for inspection to avoid changing targets.
+
+**Compatibility.** OpenSaola v1.6.0 may omit upgrade results. Saola CLI v1.2.0 still checks the actual version, baseline and current-generation state. saola-cli v1.1.0 lacks the `UPGRADE` column and can report success while the old version is `Available`. Update the CLI first for automation that relies on exit codes.
 
 ---
 
@@ -393,7 +438,8 @@ saola create -f middleware.yaml -n production
 **Notes**:
 - `spec.baseline` is a required field, used to locate the matching package and baseline.
 - If no matching MiddlewareBaseline is found in installed packages, the command will error.
-- After creation, if `spec.operatorBaseline.name` is non-empty but the corresponding MiddlewareOperator does not exist, a warning will be printed.
+- Automatic completion fills `spec.operatorBaseline.name` and `spec.operatorBaseline.gvkName` independently. With only `gvkName: secondary` in the file, the CLI fills the baseline name and preserves `secondary`.
+- After creation the CLI matches the MID’s `spec.operatorBaseline.name` to an MO’s `spec.baseline` in the same namespace. This is a baseline name. A missing match produces a warning.
 - Middleware does not automatically create a MiddlewareOperator; it must be created independently.
 
 ---
@@ -422,7 +468,9 @@ saola get middleware -A -o json
 ```
 
 **Notes**:
-- Table output columns: `NAME`, `NAMESPACE`, `BASELINE`, `STATE`, `AGE`.
+- Table output columns: `NAME`, `NAMESPACE`, `BASELINE`, `STATE`, `VERSION`, `UPGRADE`, `AGE`.
+- `VERSION` is the selected package version. `STATE` and `UPGRADE` report reconciliation and upgrade outcomes separately. See [Check an instance upgrade](#check-an-instance-upgrade).
+- For details, run `saola get middleware <name> -n <ns> -o yaml` and read `message` on the `Updating` entry in `status.conditions`.
 - `wide` format additionally shows the `LABELS` column.
 - `name` format outputs `middleware/<name>`.
 
@@ -466,22 +514,21 @@ saola describe middleware my-redis -n production
 | Name | Short | Type | Default | Description |
 |------|-------|------|---------|-------------|
 | `<name>` | - | positional | required | Middleware instance name |
-| `--to-version` | - | string | required | Target version number |
+| `--to-version` | - | string | required | Nonempty `version` from the target package’s `metadata.yaml` |
 | `--baseline` | - | string | empty (keep current value) | Target baseline name |
 | `--namespace` | `-n` | string | empty | Target namespace |
 | `--wait` | - | duration | `0` (no wait) | Timeout for waiting for upgrade to complete |
 
 **Examples**:
 ```bash
-saola upgrade middleware my-redis --to-version 7.2.1
-saola upgrade middleware my-redis --to-version 7.2.1 --baseline redis-standalone-v2
-saola upgrade mw my-redis --to-version 7.2.1 --wait 5m -n production
+saola upgrade middleware my-redis -n my-ns --to-version 2.0.0
+saola upgrade mw my-redis -n my-ns --to-version 2.0.0 --wait 5m
 ```
 
 **Notes**:
-- If the previous upgrade has not yet completed (annotation still exists), the command will refuse to execute and report an error.
-- `--wait` polls every 3 seconds to check: `middleware.cn/update` annotation has disappeared and `status.state == Available`.
-- Upgrade flow executed by controller: find target version package -> switch Spec.Baseline -> update Labels -> remove annotation -> State: Updating -> Available.
+- The second command joins the first request if it is still in progress. If it has finished, the second command can trigger another publication. For routine use, run just the command with `--wait`.
+- The switch writes only `spec.baseline` in the MID spec. Omitting `--baseline` keeps the current baseline name. The instance retains explicit `necessary`, `parameters`, `operatorBaseline`, `preActions` and `configurations`. The package upgrade leaves `spec.necessary.version` intact. Defaults and rendering in the target baseline can still change the actual resources.
+- For waits, failures and compatibility, see [Check an instance upgrade](#check-an-instance-upgrade).
 
 ---
 
@@ -563,7 +610,9 @@ saola get operator -A -o yaml
 ```
 
 **Notes**:
-- Table output columns: `NAME`, `NAMESPACE`, `BASELINE`, `STATE`, `READY`, `RUNTIME`, `AGE`.
+- Table output columns: `NAME`, `NAMESPACE`, `BASELINE`, `STATE`, `READY`, `RUNTIME`, `VERSION`, `UPGRADE`, `AGE`.
+- `READY` and `RUNTIME` describe the primary MO Deployment. `VERSION` and `UPGRADE` describe package selection and publication. See [Check an instance upgrade](#check-an-instance-upgrade).
+- For details, run `saola get operator <name> -n <ns> -o yaml` and read `message` on the `Updating` entry in `status.conditions`.
 - `wide` format additionally shows the `LABELS` column.
 - Namespace is required when querying a single resource.
 
@@ -608,7 +657,7 @@ saola describe operator redis-operator -n my-ns
 | Name | Short | Type | Default | Description |
 |------|-------|------|---------|-------------|
 | `<name>` | - | positional | required | MiddlewareOperator instance name |
-| `--to-version` | - | string | required | Target upgrade version |
+| `--to-version` | - | string | required | Nonempty `version` from the target package’s `metadata.yaml` |
 | `--baseline` | - | string | empty (keep current Baseline) | Target Baseline name |
 | `--namespace` | `-n` | string | empty (required) | Target namespace |
 | `--wait` | - | duration | `0` (no wait) | Timeout for waiting for upgrade to complete |
@@ -617,15 +666,12 @@ Alias: `op`
 
 **Examples**:
 ```bash
-saola upgrade operator redis-op --to-version 1.2.0 -n my-ns
-saola upgrade operator redis-op --to-version 1.2.0 --baseline redis-ha -n my-ns
-saola upgrade op redis-op --to-version 1.2.0 -n my-ns --wait 5m
+saola upgrade operator my-redis-op -n my-ns --to-version 2.0.0 --wait 5m
 ```
 
 **Notes**:
-- If the `middleware.cn/update` annotation already exists, the previous upgrade has not yet completed and the command will refuse to execute.
-- The controller preserves Globe and PreActions during processing, clears remaining Spec, and switches to the new Baseline.
-- `--wait` polls every 2 seconds to check: annotation has disappeared and `status.state == Available`; `StateUnavailable` is treated as upgrade failure.
+- `--baseline` selects the target Operator baseline. The MO carries over `globe` and `preActions` and clears instance overrides for `deployment`, `permissionScope`, `permissions` and `configurations`. Record required settings before upgrading, review the target baseline and reapply overrides as needed.
+- Wait for the primary MO Deployment to become ready before upgrading the original MID. Both resources use the same wait and retry rules. See [Check an instance upgrade](#check-an-instance-upgrade).
 
 ---
 
@@ -660,6 +706,8 @@ saola delete operator redis-operator -n my-ns --wait 2m
 Query baselines with `saola get baseline [name] --package <package>`; the resource alias is `bl`.
 
 Named lookup supports only `middleware` and `operator`; use `saola get baseline --package <package> --kind action` to list action baselines.
+
+The CLI reads YAML documents under `baselines/` and `actions/` in path and document order, matching the requested kind in `middleware.cn/v1`. File and interactive creation use the contents and labels from one list of enabled package Secrets.
 
 ---
 
@@ -781,7 +829,7 @@ saola describe action my-action-1234567890 -n my-namespace
 
 **Syntax**: `saola run <baseline> --middleware <name> [flags]`
 
-**Description**: Create a MiddlewareAction CR to trigger a one-off operation on a specified Middleware instance. The Action name is automatically generated as `<baseline>-<unix-timestamp>` to avoid conflicts.
+**Description**: Create a MiddlewareAction CR to trigger a one-off operation on a specified Middleware instance. The API server generates a unique Action name using the baseline name as its prefix.
 
 **Arguments/Flags**:
 
@@ -800,11 +848,13 @@ saola run redis-restore --middleware my-redis --params src=backup-001 --wait 5m
 ```
 
 **Notes**:
-- `--params` supports two styles:
+- `--params` accepts JSON objects and key-value pairs:
   - Multiple specifications: `--params key1=val1 --params key2=val2`
   - Comma-separated: `--params k1=v1,k2=v2`
+  - Structured values: `--params 'resource={"redis":{"replicas":5}}'`
+  - Full JSON, including typed scalars and commas in strings: `--params '{"dryRun":true,"note":"a,b"}'`
 - Parameters are serialized as JSON into the `spec.necessary` field.
-- `--wait` polls every 2 seconds to check `status.state`: `Available` means success, `Unavailable` means failure.
+- The API server generates a distinct Action name for each run. `--wait` polls `status.state` using the name returned at creation. `Available` means success and `Unavailable` means failure. After a timeout, use `saola get action <generated-name> -n <namespace>`. Running `run` again creates another Action.
 
 ---
 
@@ -855,9 +905,9 @@ Top-level verb commands provide a kubectl-style entry point across resource type
 - **Instance upgrade**: Routed via subcommands
   - `saola upgrade middleware <name> --to-version <v> [--baseline <b>] [-n <ns>] [--wait <d>]`
   - `saola upgrade operator <name> --to-version <v> [--baseline <b>] [-n <ns>] [--wait <d>]`
-  - Aliases: `mw`, `op`
+  - Aliases: `mw`, `mid`, `op`
 
-When the first argument is not a known subcommand (`middleware`/`mw`/`operator`/`op`), it automatically takes the package upgrade path.
+When the first argument is not a known subcommand (`middleware`/`mw`/`mid`/`operator`/`op`), it automatically takes the package upgrade path.
 
 ---
 
@@ -871,7 +921,7 @@ When the first argument is not a known subcommand (`middleware`/`mw`/`operator`/
 
 | Type | Alias | Description |
 |------|-------|-------------|
-| `middleware` | `mw` | Delete Middleware resource |
+| `middleware` | `mw`, `mid` | Delete Middleware resource |
 | `operator` | `op` | Delete MiddlewareOperator resource |
 
 **Additional Flags**:
@@ -899,7 +949,7 @@ saola delete middleware my-redis --dry-run
 
 | Type | Alias | Description |
 |------|-------|-------------|
-| `middleware` | `mw` | Middleware resources |
+| `middleware` | `mw`, `mid` | Middleware resources |
 | `operator` | `op` | MiddlewareOperator resources |
 | `action` | `act` | MiddlewareAction resources |
 | `baseline` | `bl` | Baseline resources (requires `--package`) |
@@ -921,7 +971,7 @@ saola get all -n my-ns
 **Notes**:
 - `saola get package [name]` reads package Secret metadata only. Without a name, it lists packages with optional `--component` and `--version` filters. Use `saola inspect <name>` to inspect archived files.
 - `saola get baseline [name]` fetches one baseline when named, or lists baselines in the package when omitted.
-- `saola get all` outputs Middlewares, Operators, and Actions in order, with separator headers between each type.
+- `saola get all` groups tables by kind. `-o json` and `-o yaml` return one `v1/List`. `-o name` prints one resource per line without section headers.
 
 ---
 
@@ -935,7 +985,7 @@ saola get all -n my-ns
 
 | Type | Alias |
 |------|-------|
-| `middleware` | `mw` |
+| `middleware` | `mw`, `mid` |
 | `operator` | `op` |
 | `action` | `act` |
 
@@ -986,7 +1036,9 @@ saola create -f operator.yaml -n production
 saola create -f middleware.yaml --dry-run
 ```
 
-File-mode `create --dry-run` reads YAML and prints kind/name only; it does not perform server-side validation or package/baseline matching.
+Supply one resource per file. A file containing multiple resources separated by `---` fails before any resource is created. Empty and comment-only documents are allowed. This limit applies to `create -f`. A baseline file inside a package can contain multiple YAML documents.
+
+`--dry-run` requires `-f`. The CLI validates the kind, API version and Kubernetes name locally, then prints the kind and name. Older manifests that omit `apiVersion` use `middleware.cn/v1`. Supply either `metadata.name` or `metadata.generateName`. With a generated name, the preview shows the prefix and actual creation prints the name assigned by the cluster. Server-side field validation and package or baseline matching take place during actual creation.
 
 ---
 
@@ -1062,7 +1114,7 @@ saola images export ./redis \
   -o redis-images.tar
 ```
 
-Transfer both `redis-images.tar` and `redis-images.tar.lock.json`. The lock file preserves image names for import. If renamed or stored separately, select the matching file with `--lock-file`.
+Transfer both `redis-images.tar` and `redis-images.tar.lock.json`. The lock file preserves image names for import. If renamed or stored separately, select the matching file with `--lock-file`. Import and dry-run both compare the image set against the archive index and report any differences before pushing.
 
 On a machine that can reach the destination registry, install `skopeo`, copy both files, and run:
 
@@ -1127,9 +1179,13 @@ Export uses the selected backend's login credentials and has no `--creds` flag. 
 | `--platform` | `all` | Import platform, such as `linux/amd64` |
 | `--multi-arch` | `true` | Preserve multi-platform manifests when pushing |
 | `--insecure` | `false` | Skip destination registry TLS verification |
-| `--dry-run` | `false` | List destination images from an existing archive and lock file without pushing |
+| `--dry-run` | `false` | Check the lock file against the archive index and list targets without pushing |
+
+Import the `skopeo` archive together with its matching `.lock.json`. Before the first push the CLI compares the tags in `images/index.json` with the lock file. For missing or extra tags, use both files from the same export. A successful preview checks the index. Verify the actual images in the destination registry after import.
 
 #### Image discovery coverage
+
+Referenced configurations use the values supplied by each baseline. When a separate image name accompanies a repository prefix, the template selects the tag. Discovery filters out candidates with missing names or empty path segments. When a single platform is requested and the first repository lacks that architecture, the CLI tries later candidates.
 
 Discovery renders package content using `metadata.app.version` and necessary parameter defaults. It cannot enumerate all non-default conditional branches and has no `--set` / `--values` options. For offline delivery, also inventory optional features, conditional branches, upgrade jobs, and CRD default images. Dry-run output is not a complete inventory for every deployment scenario.
 
@@ -1137,7 +1193,7 @@ Discovery renders package content using `metadata.app.version` and necessary par
 
 ### 3.8 Local Package Validation
 
-`saola validate <pkg-dir>` (equivalent to `saola package validate`) checks `metadata.yaml`, YAML documents, OpenSaola CR structure, and rendered MiddlewareConfiguration templates without connecting to a cluster. Failure returns a nonzero exit code; success reports file, document, and rendered-template counts.
+`saola validate <pkg-dir>` (equivalent to `saola package validate`) checks `metadata.yaml`, YAML documents, OpenSaola CR structure, and rendered MiddlewareConfiguration templates without connecting to a cluster. The CLI renders parameters with each baseline’s sample form values before rendering its configuration references. Failure returns a nonzero exit code. Success reports file, document and configuration-template counts. The `deferred` field lists checks that need instance inputs or values supplied by a PreAction.
 
 ```bash
 saola validate ./redis
@@ -1211,28 +1267,12 @@ description: "Redis package"     # Package description
 
 Packages manage state through Labels and Annotations on the Secret:
 
-```
-[Install Request]
-    |
-    v
-Secret created (enabled=false, install=true)
-    |
-    v (OpenSaola processes)
-Install success -> enabled=true, install annotation removed
-Install failure -> enabled=false, installError annotation set
-    |
-[Uninstall Request]
-    |
-    v
-CLI checks Middleware / MiddlewareOperator references
-    |
-    v
-Add package-secret-cleanup finalizer and delete the Secret
-    |
-    v (Secret Terminating, OpenSaola second-checks and processes)
-No references -> clean package resources -> delete MiddlewarePackage -> remove finalizer -> Secret deleted
-Still referenced -> write uninstallError and keep the finalizer
-```
+| Stage | Observation | What to do |
+|---|---|---|
+| Staging | The immutable Secret has `middleware.cn/project=saola-cli-staging` and no install request yet. | The CLI checks for conflicting names for the component and version. After interruption, run `saola upgrade <directory>` with the original name and contents. |
+| Activation | The CLI changes the project label to `opensaola` and sets `middleware.cn/install=true`. | The controller sets `middleware.cn/enabled=true` after installation. Read `middleware.cn/installError` if rejected. |
+| Switch | The new package is enabled and the previous package is disabled. Both archives remain. | Upgrade MO and MID separately. Existing instances can still reference a disabled package. |
+| Uninstall | The CLI checks instance references, adds a cleanup finalizer and requests Secret deletion. | The controller checks references again and releases the finalizer after cleanup. Check `middleware.cn/uninstallError` for remaining references. |
 
 ---
 
@@ -1240,7 +1280,7 @@ Still referenced -> write uninstallError and keep the finalizer
 
 ### 5.1 Secret Generated After Package Installation
 
-The Secret created by `saola install` / `saola package install` has the following structure:
+This example shows the Secret when the CLI submits the install request after staging. On success, the controller updates the enabled label and clears the request.
 
 ```yaml
 apiVersion: v1
@@ -1249,7 +1289,7 @@ metadata:
   name: <name>-<version>         # Default, can be overridden with --name
   namespace: middleware-operator  # pkg-namespace
   labels:
-    middleware.cn/project: OpenSaola
+    middleware.cn/project: opensaola
     middleware.cn/component: <metadata.name>
     middleware.cn/packageversion: <metadata.version>
     middleware.cn/packagename: <secret-name>
@@ -1267,7 +1307,7 @@ data:
 
 | Label Key | Value | Description |
 |-----------|-------|-------------|
-| `middleware.cn/project` | `OpenSaola` | Identifies the Secret as belonging to the OpenSaola system |
+| `middleware.cn/project` | `opensaola` | New packages use this label. Queries also recognize `zeus-operator`. |
 | `middleware.cn/component` | `<metadata.name>` | Middleware component name (e.g., `redis`) |
 | `middleware.cn/packageversion` | `<metadata.version>` | Package version number |
 | `middleware.cn/packagename` | `<secret-name>` | Package Secret name |
@@ -1294,7 +1334,7 @@ data:
 |-----|-------------|
 | `package` (`packages.Release` constant, value is `"package"`) | zstd-compressed TAR archive byte content |
 
-The Secret is marked as `immutable: true`, so upgrades require deletion and recreation.
+`immutable: true` protects the published archive. Each new version uses a separate package Secret. Identical content under the same name can reuse the existing Secret.
 
 ---
 
@@ -1302,89 +1342,75 @@ The Secret is marked as `immutable: true`, so upgrades require deletion and recr
 
 ### 6.1 Complete Flow from Scratch
 
+Use a test cluster with OpenSaola installed. Prepare the `my-ns` namespace and both instance manifests. In the example package’s `metadata.yaml`, `name` is `redis` and `version` changes from `1.0.0` to `2.0.0`. Substitute your package versions and resource names.
+
 ```bash
-# 1. Build package (optional for offline scenarios)
-saola build ./my-redis-pkg --output ./dist/redis-1.0.0.pkg
-
-# 2. Install package to cluster
+saola validate ./my-redis-pkg
 saola install ./my-redis-pkg --wait 5m
-
-# 3. View installed packages
-saola get package
-
-# 4. View baselines in the package
 saola get baseline --package redis-1.0.0
+saola get baseline --package redis-1.0.0 --kind operator
+```
 
-# 5. Create MiddlewareOperator (if needed)
+For an Operator-managed instance, create the MO first and check that its primary Deployment is ready. The MID’s `spec.operatorBaseline.name` must match the MO’s `spec.baseline`. Skip the MO steps for instances that do not use an Operator.
+
+```bash
 saola create -f operator.yaml -n my-ns
+saola get operator my-redis-op -n my-ns
+```
 
-# 6. Create Middleware instance
+Create the MID, verify reads and writes, and record a value to read back after the upgrade.
+
+```bash
 saola create -f middleware.yaml -n my-ns
-# Or use interactive mode
-saola create
-
-# 7. View resource status
 saola get all -n my-ns
-
-# 8. View details
 saola describe middleware my-redis -n my-ns
 ```
 
 ### 6.2 Package Lifecycle
 
+Check and publish the target package. The package command waits for activation. Keep the old package while instances may still use `1.0.0`.
+
 ```bash
-# Install
-saola install ./redis-pkg --wait 5m
-
-# View
-saola get package
-saola inspect redis-1.0.0
-
-# Upgrade
+saola validate ./redis-pkg-v2
 saola upgrade ./redis-pkg-v2 --wait 5m
-
-# Uninstall
-saola uninstall redis-1.0.0 --wait 5m
+saola get package redis-2.0.0
+saola get baseline --package redis-2.0.0 --kind operator
+saola get baseline --package redis-2.0.0
 ```
 
-### 6.3 Middleware Instance Lifecycle
+### 6.3 Upgrade the MO then the MID
+
+This example keeps both baseline names. If a baseline was renamed, check compatibility and specify its new name with `--baseline`. Verify that the new Operator supports existing instances before upgrading the MO.
 
 ```bash
-# Create
-saola create -f middleware.yaml -n production
-
-# View status
-saola get middleware -n production
-saola describe middleware my-redis -n production
-
-# Version upgrade
-saola upgrade middleware my-redis --to-version 2.0.0 -n production --wait 5m
-
-# Execute operations
-saola run redis-backup --middleware my-redis -n production --wait 5m
-
-# Delete
-saola delete middleware my-redis -n production --wait 2m
+saola upgrade operator my-redis-op -n my-ns --to-version 2.0.0 --wait 5m
+saola get operator my-redis-op -n my-ns
 ```
 
-### 6.4 Operator Lifecycle
+Once the MO upgrade succeeds and the primary Deployment is ready, upgrade the MID.
 
 ```bash
-# Create
-saola create -f operator.yaml -n production
-
-# View status
-saola get operator -n production
-saola describe operator redis-operator -n production
-
-# Upgrade
-saola upgrade operator redis-operator --to-version 2.0.0 -n production --wait 5m
-
-# Delete
-saola delete operator redis-operator -n production --wait 2m
+saola upgrade middleware my-redis -n my-ns --to-version 2.0.0 --wait 5m
+saola get middleware my-redis -n my-ns
 ```
 
----
+See [Check an instance upgrade](#check-an-instance-upgrade) to verify `UPGRADE`, `VERSION` and `BASELINE`. Check workloads and service endpoints, then read back the value recorded before the upgrade. If the upgrade fails, inspect `Updating.message` and retain the source archive.
+
+### 6.4 Clean up test instances
+
+**Only run cleanup when testing is over and you can discard the data.** Delete the test MID first.
+
+```bash
+saola delete middleware my-redis -n my-ns --wait 2m
+```
+
+Confirm that the managed resources are gone and no other instance needs this Operator before deleting the test MO.
+
+```bash
+saola delete operator my-redis-op -n my-ns --wait 2m
+```
+
+Before uninstalling a package, check references across namespaces with `saola get middleware -A` and `saola get operator -A`. Only run `saola uninstall redis-1.0.0 --wait 5m` once no instance or rollback needs the old package.
 
 ### 6.5 Offline Package and Image Delivery
 
@@ -1472,9 +1498,11 @@ Interactive mode parses JSON Schema from the baseline's `spec.necessary` field a
 | Type | Form Component | Validation Rules |
 |------|---------------|-----------------|
 | `string` | Text input | `required` validation, `pattern` regex validation |
-| `int` | Text input | Integer validation, `min`/`max` range validation |
+| `int`, `integer` | Text input | Validates an integer and its bounds, then writes an integer |
+| `number` | Text input | Validates a finite number and its bounds, then writes a number |
+| `bool`, `boolean` | Dropdown select | Writes the selected `true` or `false` as a boolean |
 | `password` | Password input (hidden) | `required` validation, multiple `patterns` regex validation |
-| `enum` | Dropdown select | Options from `options` field (comma-separated) |
+| `enum` | Dropdown select | Accepts a comma-separated string or an array of strings |
 | `version` | Dropdown select / Text input | Options from package metadata's `app.version` list; falls back to text input when no list is available |
 | `storageClass` | Dropdown select / Text input | Options from cluster's StorageClass list; falls back to text input when unavailable |
 
@@ -1489,17 +1517,19 @@ Interactive mode parses JSON Schema from the baseline's `spec.necessary` field a
 | `description` | string | Supplementary description |
 | `placeholder` | string | Hint text for empty input |
 | `pattern` | string | Regex validation (used by string type) |
-| `min` | float64 | Numeric lower bound (used by int type) |
-| `max` | float64 | Numeric upper bound (used by int type) |
-| `options` | string | Comma-separated list of allowed values (used by enum type) |
+| `min` | Number or numeric string | Inclusive lower bound for numeric fields |
+| `max` | Number or numeric string | Inclusive upper bound for numeric fields |
+| `options` | String or array of strings | Enum options, e.g. `"ClusterIP,NodePort"` or `["ClusterIP","NodePort"]` |
 | `patterns` | []PatternRule | Multiple validation rules (used by password type) |
 
 ### 7.3 Parameter Validation
 
 - **Required validation**: Fields with `required=true` do not accept blank input.
 - **Regex validation**: Regular expressions defined in `pattern` or `patterns` are used for input validation; description is displayed when a match fails.
-- **Range validation**: `int` type supports `min` and `max`; prompts with minimum/maximum values when out of range.
+- **Range validation** applies `min` and `max` to integers and numbers, including bounds set to zero.
 - **Enum validation**: `enum` type only allows selection from `options`.
+
+When a baseline declares a plain string at `spec.necessary.repository`, the form uses it as the default image repository. For an empty declaration, enter a registry prefix reachable from the cluster, such as `registry.example.com/middleware`.
 
 **Value collection and nesting**:
 
@@ -1517,28 +1547,24 @@ User input values are collected as a flat map keyed by dot-separated paths (e.g.
 
 ### 8.1 Table Format
 
-Default output format. Uses `text/tabwriter` to implement aligned tables. Supports three input data types:
-
-- `[][]string`: First row is headers, subsequent rows are data
-- `[]map[string]string`: Keys serve as column names
-- Any struct slice: Exported field names serve as column names (uppercase), values formatted via `fmt.Sprint`
-
-`wide` format is a variant of `table` where the caller passes row structures containing additional fields (such as LABELS).
+The default MID and MO tables include `STATE`, `VERSION` and `UPGRADE`. For an MO, `READY` and `RUNTIME` refer to the primary Deployment. Use `-o wide` to show labels. See [Check an instance upgrade](#check-an-instance-upgrade) for upgrade states.
 
 ### 8.2 JSON Format
 
-Uses `encoding/json`'s `Encoder` with 2-space indentation.
+Named `get middleware`, `get operator` and `get action` queries return one object, including additional fields from the API server. `get all -o json` returns one `apiVersion: v1`, `kind: List` object. Read `.items[]` to extract each resource’s kind, namespace and name.
+
+```bash
+saola get all -n my-ns -o json |
+  jq -r '.items[] | [.kind, .metadata.namespace, .metadata.name] | @tsv'
+```
 
 ### 8.3 YAML Format
 
-Uses `gopkg.in/yaml.v3`'s `Encoder` with 2-space indentation.
+Run `saola get operator my-redis-op -n my-ns -o yaml` to see the full status of one MO. `get all -o yaml` uses the same `List` structure as JSON. `create -f` accepts a single MID or MO manifest.
 
 ### 8.4 Name Format
 
-Outputs `type/name` format, one per line. Similar to `kubectl get -o name`.
-
-- Implemented via NamePrinter, which requires the caller to set the `ResourceType` field.
-- Supports extracting `Name` or `NAME` fields from structs via reflection, and also supports embedded `ObjectMeta.Name`.
+`saola get all -n my-ns -o name` prints one `type/name` per line without group headers. To distinguish identical names across namespaces, use the JSON example above with `-A` in place of `-n my-ns`.
 
 ---
 
@@ -1554,7 +1580,7 @@ The `Config` struct contains the following fields:
 |-------|-------------------------------------|---------|
 | `Kubeconfig` | `--kubeconfig` -> `$KUBECONFIG` | empty (uses `~/.kube/config`) |
 | `Context` | `--context` | empty (uses kubeconfig default context) |
-| `Namespace` | `--namespace` -> `$SAOLA_NAMESPACE` | empty (command layer falls back to `default`) |
+| `Namespace` | `--namespace` → manifest namespace (`create -f` only) → `SAOLA_NAMESPACE` | Named MO operations require an explicit namespace. See [2.2 Namespace Options](#22-namespace-options). |
 | `PkgNamespace` | `--pkg-namespace` -> `$SAOLA_PKG_NAMESPACE` | `middleware-operator` |
 | `LogLevel` | `--log-level` | `info` |
 | `NoColor` | `--no-color` | `false` |
@@ -1590,49 +1616,10 @@ saola-cli creates the following resources in the Kubernetes cluster, consumed by
 
 ### 10.3 Complete Data Flow Diagram
 
-```
-+------------------------+
-| dataservice-baseline   |
-| (CUE/Go templates,    |
-|  Baseline definitions) |
-+----------+-------------+
-           |
-           | Build artifacts
-           v
-+----------+-------------+
-| Local package dir      |
-| metadata.yaml          |
-| baselines/             |
-| configurations/        |
-| actions/               |
-| crds/                  |
-+----------+-------------+
-           |
-           | saola build / install
-           v
-+----------+-------------+
-| K8s Secret             |
-| (zstd TAR in data)     |  <--- pkg-namespace (middleware-operator)
-| Labels + Annotations   |
-+----------+-------------+
-           |
-           | OpenSaola Watch
-           v
-+----------+-------------+
-| OpenSaola              |
-| Package Service        |
-| (decompress, parse,    |
-|  cache)                |
-+----------+-------------+
-           |
-           | saola create / middleware create / operator create
-           v
-+----------+---+---+-----+
-| Middleware   | MiddlewareOperator  | MiddlewareAction  |
-| CR           | CR                  | CR                |
-+--------------+-----+---------+----+-------------------+
-                     |         |        |
-                     v         v        v
-              OpenSaola Reconcile Controllers
-              (deploy underlying resources, state management, upgrades, deletion)
+```text
+Package directory ── saola build ──→ local .pkg archive
+Package directory ── saola install / upgrade ──→ Secret ──→ activation
+Manifest ── saola create ──→ MO / MID ──→ managed resources
+saola upgrade operator / middleware ──→ instance request ──→ Updating
+saola run ──→ MiddlewareAction ──→ action result
 ```

@@ -31,7 +31,16 @@ const LabelDefinition = "middleware.cn/definition"
 // ProjectOpenSaola 是 opensaola 使用的 project label 值。
 // 镜像自 opensaola 模块的 internal/service/consts.ProjectOpenSaola，
 // saola-cli 无法直接导入 internal 包。
-const ProjectOpenSaola = "opensaola"
+const (
+	ProjectOpenSaola = "opensaola"
+	ProjectLegacy    = "zeus-operator"
+)
+
+// IsPackageProject accepts the project labels watched by the package controller.
+// 兼容包控制器识别的新旧项目标签。
+func IsPackageProject(project string) bool {
+	return project == ProjectOpenSaola || project == ProjectLegacy
+}
 
 // Release is the Secret data key for the zstd-compressed package TAR.
 // Mirrors internal/service/packages.Release from the opensaola module.

@@ -17,17 +17,21 @@ limitations under the License.
 package pkgcmd
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	zeusv1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/saola-cli/internal/config"
 	saolaconsts "github.com/harmonycloud/saola-cli/internal/consts"
 	"github.com/harmonycloud/saola-cli/internal/packager"
+	"github.com/harmonycloud/saola-cli/internal/packages"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -287,6 +291,7 @@ func TestInstall_InvalidDir(t *testing.T) {
 func TestUninstall_Success(t *testing.T) {
 	ns := "test-ns"
 	secret := &corev1.Secret{
+		Data: map[string][]byte{saolaconsts.Release: []byte("packed release")},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "redis-v1",
 			Namespace: ns,
@@ -323,6 +328,7 @@ func TestUninstall_Success(t *testing.T) {
 func TestUninstall_BlocksWhenPackageIsUsed(t *testing.T) {
 	ns := "test-ns"
 	secret := &corev1.Secret{
+		Data: map[string][]byte{saolaconsts.Release: []byte("packed release")},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "redis-v1",
 			Namespace: ns,
@@ -371,6 +377,7 @@ func TestUninstall_BlocksWhenPackageIsUsed(t *testing.T) {
 func TestDisable_Success(t *testing.T) {
 	ns := "test-ns"
 	secret := &corev1.Secret{
+		Data: map[string][]byte{saolaconsts.Release: []byte("packed release")},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "redis-v1",
 			Namespace: ns,
@@ -461,29 +468,83 @@ func TestUpgrade_NewSecret(t *testing.T) {
 	}
 }
 
-// TestUpgrade_ReplaceExisting verifies that upgrade deletes the old Secret and creates a new one.
-//
-// TestUpgrade_ReplaceExisting 验证 upgrade 删除旧 Secret 后创建新 Secret。
-func TestUpgrade_ReplaceExisting(t *testing.T) {
-	dir := makePkgDir(t)
-	existing := buildPackedSecret(t, dir, "test-ns")
-	cli := newFakeClient(existing)
-
-	o := &UpgradeOptions{
-		Config: testConfig(),
-		PkgDir: dir,
-		Client: cli,
+func TestUpgrade_ReusesExistingPackageSecret(t *testing.T) {
+	for _, state := range []string{"enabled", "installing", "disabled"} {
+		t.Run(state, func(t *testing.T) {
+			dir := makePkgDir(t)
+			original := buildPackedSecret(t, dir, "test-ns")
+			original.UID = "original-package"
+			original.Finalizers = []string{"keep-package"}
+			if state != "installing" {
+				original.Annotations = nil
+			}
+			if state == "enabled" {
+				original.Labels[zeusv1.LabelEnabled] = "true"
+			}
+			// The same source files in a fresh checkout have different TAR timestamps.
+			if err := os.Chtimes(filepath.Join(dir, "metadata.yaml"), time.Unix(42, 0), time.Unix(42, 0)); err != nil {
+				t.Fatal(err)
+			}
+			cli := newFakeClient(original)
+			o := &UpgradeOptions{Config: testConfig(), PkgDir: dir, Client: cli}
+			if err := o.Run(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			stored := &corev1.Secret{}
+			if err := cli.Get(context.Background(), sigs.ObjectKeyFromObject(original), stored); err != nil {
+				t.Fatal(err)
+			}
+			if stored.UID != original.UID || stored.DeletionTimestamp != nil || !reflect.DeepEqual(stored.Data, original.Data) || !reflect.DeepEqual(stored.Finalizers, original.Finalizers) {
+				t.Fatal("upgrade replaced or deleted the original package")
+			}
+			_, pending := stored.Annotations[zeusv1.LabelInstall]
+			if pending != (state != "enabled") {
+				t.Errorf("install request = %v for %s", pending, state)
+			}
+		})
 	}
-	if err := o.Run(context.Background()); err != nil {
-		t.Fatalf("expected nil error, got: %v", err)
-	}
+}
 
-	// The Secret should still exist (deleted then re-created).
-	// Secret 应仍然存在（先删后建）。
-	secret := &corev1.Secret{}
-	key := sigs.ObjectKey{Name: "testpkg-1.0.0", Namespace: "test-ns"}
-	if err := cli.Get(context.Background(), key, secret); err != nil {
-		t.Fatalf("Secret not found after upgrade: %v", err)
+func TestUpgrade_LeavesConflictingSecretsIntact(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*corev1.Secret)
+		want   string
+	}{
+		{"changed-content", func(*corev1.Secret) {}, "bump version"},
+		{"unrelated-secret", func(s *corev1.Secret) { s.Labels = nil }, "belongs to another resource"},
+		{"unrelated-component", func(s *corev1.Secret) { s.Labels[zeusv1.LabelComponent] = "other" }, "different package"},
+		{"pending-uninstall", func(s *corev1.Secret) { s.Annotations[zeusv1.LabelUnInstall] = "true" }, "pending uninstall"},
+		{"failed", func(s *corev1.Secret) { s.Annotations[zeusv1.AnnotationInstallError] = "invalid baseline" }, "invalid baseline"},
+		{"terminating", func(s *corev1.Secret) { now := metav1.Now(); s.DeletionTimestamp = &now }, "being deleted"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := makePkgDir(t)
+			original := buildPackedSecret(t, dir, "test-ns")
+			original.Name = "custom-name"
+			original.Labels[zeusv1.LabelPackageName] = original.Name
+			original.UID = "original-package"
+			original.Finalizers = []string{"keep-package"}
+			tc.mutate(original)
+			cli := newFakeClient(original)
+			if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("updated"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			stored := &corev1.Secret{}
+			key := sigs.ObjectKeyFromObject(original)
+			if err := cli.Get(context.Background(), key, stored); err != nil {
+				t.Fatal(err)
+			}
+			before := stored.DeepCopy()
+			o := &UpgradeOptions{Config: testConfig(), PkgDir: dir, Name: original.Name, Client: cli}
+			if err := o.Run(context.Background()); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected %q, got %v", tc.want, err)
+			}
+			if err := cli.Get(context.Background(), key, stored); err != nil || !reflect.DeepEqual(before, stored) {
+				t.Fatalf("upgrade modified original Secret: %v", err)
+			}
+		})
 	}
 }
 
@@ -561,6 +622,39 @@ func TestBuild_DefaultOutputName(t *testing.T) {
 	expected := filepath.Join(tmpCwd, "testpkg-1.0.0.pkg")
 	if _, err := os.Stat(expected); err != nil {
 		t.Fatalf("expected output file %s not found: %v", expected, err)
+	}
+}
+
+func TestBuild_RepeatInsidePackage(t *testing.T) {
+	dir := makePkgDir(t)
+	t.Chdir(dir)
+	if err := os.WriteFile("older.pkg", []byte("previous build"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, output := range []string{"", "dist/custom.archive"} {
+		path := output
+		if path == "" {
+			path = "testpkg-1.0.0.pkg"
+		}
+		var previous []byte
+		for i := 0; i < 3; i++ {
+			o := &BuildOptions{Config: testConfig(), PkgDir: ".", Output: output}
+			if err := o.Run(); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if i > 0 && !bytes.Equal(got, previous) {
+				t.Fatalf("build %d changed output for %q", i, path)
+			}
+			files, err := packages.ReadArchiveFiles(got)
+			if err != nil || len(files) != 1 || len(files["metadata.yaml"]) == 0 {
+				t.Fatalf("unexpected archive entries or read error: count=%d err=%v", len(files), err)
+			}
+			previous = got
+		}
 	}
 }
 
@@ -734,5 +828,99 @@ func TestGet_WithPackage(t *testing.T) {
 	}
 	if err := o.Run(context.Background()); err != nil {
 		t.Fatalf("expected nil error, got: %v", err)
+	}
+}
+
+func TestPackageMutationsRejectUnrelatedSecret(t *testing.T) {
+	for _, project := range []string{"", saolaconsts.ProjectOpenSaola} {
+		original := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "registry", Namespace: "test-ns", Labels: map[string]string{zeusv1.LabelProject: project}}, Data: map[string][]byte{"ordinary": []byte("fixture")}}
+		cli := newFakeClient(original)
+		ctx := context.Background()
+		for _, op := range []func(context.Context) error{
+			(&DisableOptions{Config: testConfig(), Name: original.Name, Client: cli}).Run,
+			(&UninstallOptions{Config: testConfig(), Name: original.Name, Client: cli}).Run,
+		} {
+			if err := op(ctx); err == nil || !strings.Contains(err.Error(), "not an OpenSaola package Secret") {
+				t.Fatalf("mutation returned %v", err)
+			}
+			got := &corev1.Secret{}
+			if err := cli.Get(ctx, sigs.ObjectKeyFromObject(original), got); err != nil || got.DeletionTimestamp != nil || len(got.Finalizers) != 0 || !reflect.DeepEqual(got.Labels, original.Labels) {
+				t.Fatalf("non-package Secret changed: %v", err)
+			}
+		}
+	}
+}
+
+func TestPackageVersionNameIsSharedByInstallAndUpgrade(t *testing.T) {
+	dir := makePkgDir(t)
+	cli := newFakeClient()
+	ctx := context.Background()
+	if err := (&InstallOptions{Config: testConfig(), PkgDir: dir, Client: cli, Name: "first"}).Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, publish := range []func(context.Context) error{
+		(&InstallOptions{Config: testConfig(), PkgDir: dir, Client: cli}).Run,
+		(&UpgradeOptions{Config: testConfig(), PkgDir: dir, Client: cli, Name: "third"}).Run,
+	} {
+		if err := publish(ctx); err == nil || !strings.Contains(err.Error(), "first") {
+			t.Fatalf("expected existing name in conflict message, got %v", err)
+		}
+	}
+	secrets := &corev1.SecretList{}
+	if err := cli.List(ctx, secrets); err != nil || len(secrets.Items) != 1 || secrets.Items[0].Name != "first" {
+		t.Fatalf("unexpected published packages: count=%d err=%v", len(secrets.Items), err)
+	}
+}
+
+func TestResumeInterruptedPackagePublication(t *testing.T) {
+	dir := makePkgDir(t)
+	pending := buildPackedSecret(t, dir, "test-ns")
+	pending.Labels[zeusv1.LabelProject] = stagedProject
+	pending.Annotations = nil
+	pending.UID = "original"
+	cli := newFakeClient(pending)
+	if err := (&InstallOptions{Config: testConfig(), PkgDir: dir, Client: cli}).Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := &corev1.Secret{}
+	if err := cli.Get(context.Background(), sigs.ObjectKeyFromObject(pending), got); err != nil || got.UID != pending.UID || got.Labels[zeusv1.LabelProject] != saolaconsts.ProjectOpenSaola || got.Annotations[zeusv1.LabelInstall] != "true" {
+		t.Fatalf("expected original Secret with install request: %v", err)
+	}
+}
+
+func TestConcurrentVersionCandidatesPublishOnlyOnce(t *testing.T) {
+	ctx := t.Context()
+	dir := makePkgDir(t)
+	var contenders []*corev1.Secret
+	cli := newFakeClient()
+	for _, name := range []string{"aaa", "bbb"} {
+		s := buildPackedSecret(t, dir, "test-ns")
+		s.Name = name
+		s.Labels[zeusv1.LabelPackageName] = name
+		s.Labels[zeusv1.LabelProject] = stagedProject
+		s.Annotations = nil
+		if err := cli.Create(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+		contenders = append(contenders, s)
+	}
+	done := make(chan error, len(contenders))
+	for _, s := range contenders {
+		go func() { done <- publishStagedPackage(ctx, cli, s) }()
+	}
+	var successes int
+	for range contenders {
+		if err := <-done; err == nil {
+			successes++
+		} else if !strings.Contains(err.Error(), "aaa") {
+			t.Fatal(err)
+		}
+	}
+	items := &corev1.SecretList{}
+	if err := cli.List(ctx, items); err != nil {
+		t.Fatal(err)
+	}
+	if successes != 1 || len(items.Items) != 1 || items.Items[0].Name != "aaa" || items.Items[0].Labels[zeusv1.LabelProject] != saolaconsts.ProjectOpenSaola {
+		t.Fatalf("successful publications=%d remaining secrets=%d", successes, len(items.Items))
 	}
 }

@@ -17,6 +17,7 @@ limitations under the License.
 package packagevalidator
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -169,5 +170,121 @@ metadata:
 
 	if _, err := ValidateDir(dir); err != nil {
 		t.Fatalf("expected directory to validate, got %v", err)
+	}
+}
+
+func TestValidateFilesResolvesBaselineInputsSeparately(t *testing.T) {
+	files := validFiles(`apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Values.label | quote }}
+data:
+  version: {{ semverCompare ">=1.0.0" .Values.version | quote }}
+  password: "{{ .Values.password }}"
+`)
+	baseline := `apiVersion: middleware.cn/v1
+kind: MiddlewareBaseline
+metadata: {name: sample}
+spec:
+  necessary:
+    version: '{"type":"version","default":"8.2.8"}'
+    password: '{"type":"password","required":true}'
+  parameters:
+    version: "{{ .Necessary.version }}"
+    pods:
+      - password: '"{{ .Necessary.password }}"'
+  configurations:
+    - name: test-config
+      values:
+        label: "{{ .Globe.Name }}"
+        version: "{{ .Parameters.version }}"
+        password: '"{{ (index .Parameters.pods 0).password }}"'
+`
+	files["baselines/a.yaml"] = []byte(baseline)
+	files["baselines/b.yaml"] = []byte(strings.Replace(baseline, "name: sample", "name: alternate", 1))
+	if _, err := ValidateFiles(files); err != nil {
+		t.Fatal(err)
+	}
+	files["baselines/a.yaml"] = []byte(strings.Replace(baseline, "8.2.8", "invalid", 1))
+	_, err := ValidateFiles(files)
+	if err == nil || !strings.Contains(err.Error(), "invalid semantic version") || !strings.Contains(err.Error(), "baselines/a.yaml") {
+		t.Fatalf("expected the invalid baseline to be identified: %v", err)
+	}
+}
+
+func TestValidateFilesReportsRequiredInputFromPreAction(t *testing.T) {
+	files := validFiles(`apiVersion: v1
+kind: ConfigMap
+metadata: {name: '{{ required "need runtime input" .Values.fingerprint }}'}
+`)
+	files["baselines/a.yaml"] = []byte(`kind: MiddlewareBaseline
+metadata: {name: standard}
+spec:
+  configurations: [{name: test-config}]
+  preActions: [{name: prepare}]
+`)
+	action := `kind: MiddlewareActionBaseline
+metadata: {name: prepare}
+spec:
+  steps:
+    - type: KubectlEdit
+      cue: |
+        output: {spec: {configurations: [{name: "test-config", values: {fingerprint: fp}}]}}
+`
+	path := "actions/prepare.yaml"
+	files[path] = []byte(action)
+	r, err := ValidateFiles(files)
+	if err != nil || len(r.Deferred) != 1 {
+		t.Fatalf("runtime-produced values should be reported: %+v, %v", r, err)
+	}
+	files[path] = []byte(strings.Replace(action, "test-config", "unrelated", 1))
+	if _, err := ValidateFiles(files); err == nil {
+		t.Fatal("an unrelated PreAction must not hide a missing required value")
+	}
+}
+
+func TestEmbeddedChartAndUnboundConfiguration(t *testing.T) {
+	files := validFiles(`apiVersion: v1
+kind: Secret
+metadata: {name: example}
+stringData: {token: '{{ .Values.token }}'}
+`)
+	files["vendor/example/Chart.yaml"] = []byte("apiVersion: v2\nname: example\nversion: 1.0.0")
+	files["vendor/example/templates/raw.yaml"] = []byte("{{- if .Values.enabled }}\napiVersion: v1\n{{- end }}")
+	result, err := ValidateFiles(files)
+	if err != nil || len(result.Deferred) != 1 || result.Files != 3 {
+		t.Fatalf("unexpected validation: %+v, %v", result, err)
+	}
+	files["baselines/broken.yaml"] = files["vendor/example/templates/raw.yaml"]
+	if _, err := ValidateFiles(files); err == nil {
+		t.Fatal("malformed package definition must still fail")
+	}
+}
+
+func TestDuplicatePublishedDefinitions(t *testing.T) {
+	doc := func(kind, name string) string {
+		text := "apiVersion: middleware.cn/v1\nkind: " + kind + "\nmetadata: {name: " + name + "}\n"
+		if kind == "MiddlewareConfiguration" {
+			text += "spec:\n  template: |\n    apiVersion: v1\n    kind: ConfigMap\n    metadata: {name: config}\n"
+		}
+		return text
+	}
+	files := map[string][]byte{
+		"metadata.yaml":               []byte("name: testpkg\nversion: v1\n"),
+		"actions/both.yaml":           []byte(doc("MiddlewareActionBaseline", "shared") + "---\n" + doc("MiddlewareActionBaseline", "shared")),
+		"baselines/pair.yaml":         []byte(doc("MiddlewareBaseline", "shared") + "---\n" + doc("MiddlewareOperatorBaseline", "shared")),
+		"configurations/service.yaml": []byte(doc("MiddlewareConfiguration", "service")),
+		"crds/wrapper.yml":            []byte(doc("MiddlewareConfiguration", "service")),
+		"examples/service.yaml":       []byte(doc("MiddlewareConfiguration", "service")),
+	}
+	_, err := ValidateFiles(files)
+	var result *Error
+	if !errors.As(err, &result) || len(result.Issues) != 2 {
+		t.Fatalf("expected only the two repeated definitions, got %v", err)
+	}
+	for _, origin := range []string{"actions/both.yaml#doc1", "actions/both.yaml#doc2", "configurations/service.yaml#doc1", "crds/wrapper.yml#doc1"} {
+		if !strings.Contains(err.Error(), origin) {
+			t.Errorf("missing origin %q in %v", origin, err)
+		}
 	}
 }

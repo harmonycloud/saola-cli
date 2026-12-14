@@ -17,15 +17,22 @@ limitations under the License.
 package get
 
 import (
+	"context"
+	"errors"
 	"fmt"
-	"os"
+	"io"
 
+	"github.com/harmonycloud/saola-cli/internal/client"
 	"github.com/harmonycloud/saola-cli/internal/cmd/action"
 	"github.com/harmonycloud/saola-cli/internal/cmd/middleware"
 	"github.com/harmonycloud/saola-cli/internal/cmd/operator"
 	"github.com/harmonycloud/saola-cli/internal/config"
+	"github.com/harmonycloud/saola-cli/internal/k8s"
 	"github.com/harmonycloud/saola-cli/internal/lang"
+	"github.com/harmonycloud/saola-cli/internal/printer"
 	"github.com/spf13/cobra"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	sigs "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // newGetAll returns the "get all" sub-command that aggregates middleware, operator, and action.
@@ -43,71 +50,57 @@ func newGetAll(cfg *config.Config) *cobra.Command {
 		Short: lang.T("聚合列出 middleware、operator 和 action 资源", "List middleware, operator, and action resources together"),
 		Long: lang.T(
 			`依次列出集群中的 Middleware、MiddlewareOperator 和 MiddlewareAction 资源。
-每种资源类型前打印分隔标题，空列表也会打印标题。`,
+表格按资源类型分段。JSON/YAML 输出单个 Kubernetes List。`,
 			`List Middleware, MiddlewareOperator, and MiddlewareAction resources in sequence.
-A section header is printed before each resource type, even when the list is empty.`,
+Tables are grouped by resource type. JSON/YAML output is a single Kubernetes List.`,
 		),
 		Example: `  saola get all
   saola get all -n my-ns
   saola get all -A
   saola get all -o yaml`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
+			p, err := printer.New(output)
+			if err != nil {
+				return err
+			}
+			ns := ""
+			if !allNamespaces {
+				ns, err = cfg.ResolveNamespace(namespace, "")
+				if err != nil {
+					return err
+				}
+			}
+			cli, err := client.New(cfg).Get()
+			if err != nil {
+				return err
+			}
+			if printer.IsStructured(output) {
+				return printManifestList(ctx, cli, p, cmd.OutOrStdout(), ns)
+			}
+
+			mw := &middleware.GetOptions{Config: cfg, Client: cli, Namespace: ns, AllNamespaces: allNamespaces, Output: output}
+			op := &operator.GetOptions{Config: cfg, Client: cli, Namespace: ns, AllNamespaces: allNamespaces, Output: output}
+			act := &action.GetOptions{Config: cfg, Client: cli, Namespace: ns, AllNamespaces: allNamespaces, Output: output}
 			var errs []error
-
-			// --- Middlewares ---
-			//
-			// --- Middleware 资源 ---
-			_, _ = fmt.Fprintln(os.Stdout, "=== Middlewares ===")
-			mwOpts := &middleware.GetOptions{
-				Config:        cfg,
-				Namespace:     namespace,
-				AllNamespaces: allNamespaces,
-				Output:        output,
+			for i, section := range []struct {
+				title string
+				run   func(context.Context) error
+			}{
+				{"Middlewares", mw.Run}, {"Operators", op.Run}, {"Actions", act.Run},
+			} {
+				if output != "name" {
+					if i > 0 {
+						fmt.Fprintln(cmd.OutOrStdout())
+					}
+					fmt.Fprintf(cmd.OutOrStdout(), "=== %s ===\n", section.title)
+				}
+				if err := section.run(ctx); err != nil {
+					errs = append(errs, err)
+				}
 			}
-			if err := mwOpts.Run(ctx); err != nil {
-				fmt.Fprintf(os.Stderr, "error listing middlewares: %v\n", err)
-				errs = append(errs, err)
-			}
-
-			_, _ = fmt.Fprintln(os.Stdout, "")
-
-			// --- Operators ---
-			//
-			// --- Operator 资源 ---
-			_, _ = fmt.Fprintln(os.Stdout, "=== Operators ===")
-			opOpts := &operator.GetOptions{
-				Config:        cfg,
-				Namespace:     namespace,
-				AllNamespaces: allNamespaces,
-				Output:        output,
-			}
-			if err := opOpts.Run(ctx); err != nil {
-				_, _ = fmt.Fprintf(os.Stderr, "error listing operators: %v\n", err)
-				errs = append(errs, err)
-			}
-
-			_, _ = fmt.Fprintln(os.Stdout, "")
-
-			// --- Actions ---
-			//
-			// --- Action 资源 ---
-			_, _ = fmt.Fprintln(os.Stdout, "=== Actions ===")
-			actOpts := &action.GetOptions{
-				Config:        cfg,
-				Namespace:     namespace,
-				AllNamespaces: allNamespaces,
-				Output:        output,
-			}
-			if err := actOpts.Run(ctx); err != nil {
-				_, _ = fmt.Fprintf(os.Stderr, "error listing actions: %v\n", err)
-				errs = append(errs, err)
-			}
-
-			if len(errs) > 0 {
-				return fmt.Errorf("encountered %d error(s) listing resources", len(errs))
-			}
-			return nil
+			return errors.Join(errs...)
 		},
 	}
 
@@ -116,4 +109,18 @@ A section header is printed before each resource type, even when the list is emp
 	cmd.Flags().StringVarP(&output, "output", "o", "table", lang.T("输出格式：table|yaml|json|wide|name", "Output format: table|yaml|json|wide|name"))
 
 	return cmd
+}
+
+func printManifestList(ctx context.Context, cli sigs.Reader, p printer.Printer, out io.Writer, ns string) error {
+	result := &unstructured.UnstructuredList{}
+	result.SetAPIVersion("v1")
+	result.SetKind("List")
+	for _, kind := range []string{"Middleware", "MiddlewareOperator", "MiddlewareAction"} {
+		list, err := k8s.ListManifests(ctx, cli, kind, ns)
+		if err != nil {
+			return err
+		}
+		result.Items = append(result.Items, list.Items...)
+	}
+	return p.Print(out, result.UnstructuredContent())
 }

@@ -102,7 +102,7 @@ func (o *ListOptions) Run(ctx context.Context) error {
 		return fmt.Errorf("list packages: %w", err)
 	}
 
-	if len(pkgs) == 0 {
+	if len(pkgs) == 0 && !printer.IsStructured(o.Output) {
 		fmt.Fprintln(os.Stdout, "No packages found.")
 		return nil
 	}

@@ -34,6 +34,8 @@ jobs:
           go-version-file: go.mod
       - name: Test release workflow contract
         run: bash hack/release-metadata_test.sh
+      - name: Check E2E resource cleanup
+        run: bash hack/e2e-cleanup_test.sh
       - name: Run tests with race detector
         run: go test -race ./... -count=1
 

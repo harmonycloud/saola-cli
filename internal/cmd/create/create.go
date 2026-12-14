@@ -22,13 +22,16 @@ package create
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/harmonycloud/saola-cli/internal/client"
 	"github.com/harmonycloud/saola-cli/internal/cmd/middleware"
 	"github.com/harmonycloud/saola-cli/internal/cmd/operator"
 	"github.com/harmonycloud/saola-cli/internal/config"
+	"github.com/harmonycloud/saola-cli/internal/k8s"
 	"github.com/harmonycloud/saola-cli/internal/lang"
 	"github.com/spf13/cobra"
+	"k8s.io/apimachinery/pkg/api/validation"
 	sigsyaml "sigs.k8s.io/yaml"
 )
 
@@ -36,9 +39,11 @@ import (
 //
 // kindMeta 是用于从 Kubernetes manifest 中提取 "kind" 字段的最小结构体。
 type kindMeta struct {
-	Kind     string `json:"kind"`
-	Metadata struct {
-		Name string `json:"name"`
+	APIVersion string `json:"apiVersion"`
+	Kind       string `json:"kind"`
+	Metadata   struct {
+		Name         string `json:"name"`
+		GenerateName string `json:"generateName"`
 	} `json:"metadata"`
 }
 
@@ -72,8 +77,18 @@ Supported resource types (kind): Middleware, MiddlewareOperator.`,
   saola create -f middleware.yaml
   saola create -f operator.yaml -n production
   saola create -f middleware.yaml --dry-run`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if file == "" {
+				if dryRun {
+					return fmt.Errorf("--dry-run requires --file")
+				}
+				interactiveCfg := *cfg
+				ns, err := cfg.ResolveNamespace(namespace, "")
+				if err != nil {
+					return err
+				}
+				interactiveCfg.Namespace = ns
 				// Interactive mode: enter interactive creation when -f is not provided.
 				//
 				// 交互模式：无 -f 时进入交互式创建。
@@ -81,15 +96,15 @@ Supported resource types (kind): Middleware, MiddlewareOperator.`,
 				if err != nil {
 					return fmt.Errorf("create k8s client: %w", err)
 				}
-				return RunInteractive(cmd.Context(), cfg, cli)
+				return RunInteractive(cmd.Context(), &interactiveCfg, cli)
 			}
 
 			// Read the manifest file.
 			//
 			// 读取 YAML 文件内容。
-			data, err := os.ReadFile(file)
+			data, err := k8s.ReadCreateManifest(file)
 			if err != nil {
-				return fmt.Errorf("read file %q: %w", file, err)
+				return err
 			}
 
 			// Parse only the kind and metadata.name fields.
@@ -104,11 +119,35 @@ Supported resource types (kind): Middleware, MiddlewareOperator.`,
 				return fmt.Errorf("manifest is missing required field: kind")
 			}
 
+			if meta.Kind != "Middleware" && meta.Kind != "MiddlewareOperator" {
+				return fmt.Errorf("unsupported resource kind %q (supported: Middleware, MiddlewareOperator)", meta.Kind)
+			}
+			if meta.APIVersion != "" && meta.APIVersion != "middleware.cn/v1" {
+				return fmt.Errorf("unsupported apiVersion %q for %s", meta.APIVersion, meta.Kind)
+			}
+			name := meta.Metadata.Name
+			if name == "" {
+				name = meta.Metadata.GenerateName
+			}
+			if name == "" {
+				return fmt.Errorf("metadata.name or metadata.generateName is required")
+			}
+			if meta.Metadata.Name != "" {
+				if problems := validation.NameIsDNSSubdomain(meta.Metadata.Name, false); len(problems) > 0 {
+					return fmt.Errorf("invalid metadata.name %q: %s", meta.Metadata.Name, strings.Join(problems, ", "))
+				}
+			}
+			if meta.Metadata.GenerateName != "" {
+				if problems := validation.NameIsDNSSubdomain(meta.Metadata.GenerateName, true); len(problems) > 0 {
+					return fmt.Errorf("invalid metadata.generateName %q: %s", meta.Metadata.GenerateName, strings.Join(problems, ", "))
+				}
+			}
+
 			// dry-run: print what would be created and return early.
 			//
 			// dry-run 模式：打印将要创建的资源并直接返回。
 			if dryRun {
-				fmt.Fprintf(os.Stdout, "%s/%s created (dry-run)\n", meta.Kind, meta.Metadata.Name)
+				fmt.Fprintf(os.Stdout, "%s/%s created (dry-run)\n", meta.Kind, name)
 				return nil
 			}
 
@@ -120,20 +159,19 @@ Supported resource types (kind): Middleware, MiddlewareOperator.`,
 				o := &middleware.CreateOptions{
 					Config:    cfg,
 					File:      file,
-					Namespace: namespace,
-				}
-				return o.Run(cmd.Context())
-
-			case "MiddlewareOperator":
-				o := &operator.CreateOptions{
-					Config:    cfg,
-					File:      file,
+					Manifest:  data,
 					Namespace: namespace,
 				}
 				return o.Run(cmd.Context())
 
 			default:
-				return fmt.Errorf("unsupported resource kind %q (supported: Middleware, MiddlewareOperator)", meta.Kind)
+				o := &operator.CreateOptions{
+					Config:    cfg,
+					File:      file,
+					Manifest:  data,
+					Namespace: namespace,
+				}
+				return o.Run(cmd.Context())
 			}
 		},
 	}

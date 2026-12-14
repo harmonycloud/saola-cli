@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	zeusv1 "github.com/harmonycloud/opensaola/api/v1"
@@ -266,5 +267,80 @@ func TestCompressDecompress_LargeData(t *testing.T) {
 	}
 	if !bytes.Equal(decompressed, original) {
 		t.Errorf("roundtrip mismatch: lengths got %d, want %d", len(decompressed), len(original))
+	}
+}
+
+func TestReadBaselinesByDocument(t *testing.T) {
+	t.Parallel()
+	pkg := &Package{Files: map[string][]byte{
+		"baselines/nested/b.yml": []byte(`# kind: MiddlewareBaseline
+---
+apiVersion: middleware.cn/v1
+kind: MiddlewareOperatorBaseline
+metadata: {name: op}
+---
+apiVersion: middleware.cn/v1
+kind: "MiddlewareBaseline"
+metadata: {name: second}
+---
+apiVersion: other/v1
+kind: MiddlewareBaseline
+metadata: {name: unrelated}
+---
+# comment
+`),
+		"baselines/a.yaml":      []byte("apiVersion: middleware.cn/v1\nkind: MiddlewareBaseline\nmetadata: {name: first}"),
+		"examples/ignored.yaml": []byte("apiVersion: middleware.cn/v1\nkind: MiddlewareBaseline\nmetadata: {name: example}"),
+		"actions/steps.yaml": []byte(`apiVersion: middleware.cn/v1
+kind: MiddlewareActionBaseline
+metadata: {name: start}
+---
+apiVersion: middleware.cn/v1
+kind: MiddlewareActionBaseline
+metadata: {name: stop}
+spec: {steps: []}
+`),
+	}}
+	mids, err := readBaselines[zeusv1.MiddlewareBaseline](pkg, "MiddlewareBaseline")
+	if err != nil || len(mids) != 2 || mids[0].Name != "first" || mids[1].Name != "second" {
+		t.Fatalf("instance baselines = %v, %v", mids, err)
+	}
+	mos, err := readBaselines[zeusv1.MiddlewareOperatorBaseline](pkg, "MiddlewareOperatorBaseline")
+	if err != nil || len(mos) != 1 || mos[0].Name != "op" {
+		t.Fatalf("operator baselines = %v, %v", mos, err)
+	}
+	actions, err := readBaselines[zeusv1.MiddlewareActionBaseline](pkg, "MiddlewareActionBaseline")
+	if err != nil || len(actions) != 2 || actions[1].Name != "stop" {
+		t.Fatalf("action baselines = %v, %v", actions, err)
+	}
+	pkg.Files["baselines/z.yaml"] = pkg.Files["baselines/a.yaml"]
+	if _, err := readBaselines[zeusv1.MiddlewareBaseline](pkg, "MiddlewareBaseline"); err == nil || !strings.Contains(err.Error(), "baselines/z.yaml#1") || !strings.Contains(err.Error(), "baselines/a.yaml#1") {
+		t.Fatalf("expected both duplicate sources, got %v", err)
+	}
+	pkg.Files["baselines/z.yaml"] = []byte("# empty\n---\nspec: [")
+	if _, err := readBaselines[zeusv1.MiddlewareBaseline](pkg, "MiddlewareBaseline"); err == nil || !strings.Contains(err.Error(), "baselines/z.yaml#2") {
+		t.Fatalf("expected invalid document location, got %v", err)
+	}
+}
+
+func TestPackageLookupUsesBothProjectLabels(t *testing.T) {
+	cli := &metadataClient{objects: []*metav1.PartialObjectMetadata{
+		packageMetadataObject("legacy", DataNamespace, map[string]string{zeusv1.LabelProject: "zeus-operator", zeusv1.LabelComponent: "redis"}),
+		packageMetadataObject("current", DataNamespace, map[string]string{zeusv1.LabelProject: saolaconsts.ProjectOpenSaola, zeusv1.LabelComponent: "redis"}),
+		packageMetadataObject("other", DataNamespace, map[string]string{zeusv1.LabelProject: saolaconsts.ProjectOpenSaola, zeusv1.LabelComponent: "mysql"}),
+		packageMetadataObject("ordinary", DataNamespace, map[string]string{zeusv1.LabelComponent: "redis"}),
+	}}
+	found, err := List(t.Context(), cli, Option{LabelComponent: "redis"})
+	if err != nil || len(found) != 2 || found[0].Name != "legacy" || found[1].Name != "current" {
+		t.Fatalf("list=%v, %v", found, err)
+	}
+	if _, err := GetSummary(t.Context(), cli, "legacy"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GetSummary(t.Context(), cli, "ordinary"); err == nil {
+		t.Fatal("ordinary Secret returned as package")
+	}
+	if _, err := parseSecret(&corev1.Secret{Data: map[string][]byte{Release: []byte("ignored")}}); err == nil || !strings.Contains(err.Error(), "not an OpenSaola package") {
+		t.Fatalf("unexpected archive lookup: %v", err)
 	}
 }

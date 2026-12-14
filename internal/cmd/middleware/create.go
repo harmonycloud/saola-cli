@@ -29,6 +29,7 @@ import (
 	"github.com/harmonycloud/saola-cli/internal/lang"
 	"github.com/harmonycloud/saola-cli/internal/packages"
 	"github.com/spf13/cobra"
+	corev1 "k8s.io/api/core/v1"
 	sigs "sigs.k8s.io/controller-runtime/pkg/client"
 	sigsyaml "sigs.k8s.io/yaml"
 )
@@ -40,6 +41,7 @@ type CreateOptions struct {
 	Config    *config.Config
 	Namespace string
 	File      string
+	Manifest  []byte
 	// Client is injected in tests; nil means use client.New(cfg).
 	//
 	// Client 在测试中注入；为 nil 时使用 client.New(cfg)。
@@ -60,10 +62,10 @@ func NewCmdCreate(cfg *config.Config) *cobra.Command {
 			`Read a Middleware manifest from a YAML file and create it in the cluster.`,
 		),
 		Example: `  # 从清单文件创建 / Create from a manifest file
-  saola middleware create -f middleware.yaml
+  saola create -f middleware.yaml
 
   # 覆盖命名空间 / Override namespace
-  saola middleware create -f middleware.yaml -n production`,
+  saola create -f middleware.yaml -n production`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return o.Run(cmd.Context())
 		},
@@ -83,9 +85,13 @@ func (o *CreateOptions) Run(ctx context.Context) error {
 	// 1. Read the manifest file.
 	//
 	// 读取 YAML 文件内容。
-	data, err := os.ReadFile(o.File)
-	if err != nil {
-		return fmt.Errorf("read file %s: %w", o.File, err)
+	data := o.Manifest
+	var err error
+	if data == nil {
+		data, err = zeusk8s.ReadCreateManifest(o.File)
+		if err != nil {
+			return fmt.Errorf("parse middleware manifest: %w", err)
+		}
 	}
 
 	// 2. Deserialize into Middleware using sigs.k8s.io/yaml so that json struct tags
@@ -98,22 +104,11 @@ func (o *CreateOptions) Run(ctx context.Context) error {
 		return fmt.Errorf("parse middleware manifest: %w", err)
 	}
 
-	// 3. Override namespace when --namespace is explicitly provided.
-	//
-	// 若指定了 --namespace，则覆盖 manifest 中的 namespace。
-	ns := o.Namespace
-	if ns == "" {
-		ns = o.Config.Namespace
-	}
-	if ns != "" {
-		mw.Namespace = ns
-	}
-	// Middleware resources default to the "default" namespace when no namespace is specified,
-	// matching kubectl behavior for namespaced resources.
-	//
-	// Middleware 资源在未指定 namespace 时默认使用 "default"，与 kubectl 对 namespaced 资源的行为一致。
-	if mw.Namespace == "" {
-		mw.Namespace = "default"
+	// An explicit flag overrides the manifest. Environment defaults only fill an empty namespace.
+	original := mw.DeepCopy()
+	mw.Namespace, err = o.Config.ResolveNamespace(o.Namespace, mw.Namespace)
+	if err != nil {
+		return err
 	}
 
 	// 4. Create the resource via the k8s helper.
@@ -135,11 +130,15 @@ func (o *CreateOptions) Run(ctx context.Context) error {
 		return err
 	}
 
-	if err = zeusk8s.CreateMiddleware(ctx, cli, &mw); err != nil {
+	manifest, err := zeusk8s.EnrichedManifest(data, "Middleware", original, &mw)
+	if err != nil {
+		return fmt.Errorf("prepare Middleware manifest: %w", err)
+	}
+	if err = cli.Create(ctx, manifest); err != nil {
 		return fmt.Errorf("create middleware %s/%s: %w", mw.Namespace, mw.Name, err)
 	}
 
-	fmt.Fprintf(os.Stdout, "middleware/%s created\n", mw.Name)
+	fmt.Fprintf(os.Stdout, "middleware/%s created\n", manifest.GetName())
 
 	// Warn if the Middleware needs a MiddlewareOperator but no instance uses the
 	// referenced MiddlewareOperatorBaseline yet. operatorBaseline.name is a
@@ -160,8 +159,8 @@ func (o *CreateOptions) Run(ctx context.Context) error {
 				)
 			} else if !found {
 				fmt.Fprintf(os.Stderr,
-					"warning: no MiddlewareOperator using baseline %q found in namespace %q; "+
-						"create it with 'saola operator create' or the Middleware may not become Available\n",
+					lang.T("警告：命名空间 %[2]q 中没有使用基线 %[1]q 的 MiddlewareOperator。可使用 'saola create -f operator.yaml -n %[2]s' 创建。\n",
+						"Warning: no MiddlewareOperator using baseline %[1]q found in namespace %[2]q. Create it with 'saola create -f operator.yaml -n %[2]s' or the Middleware may not become Available.\n"),
 					mw.Spec.OperatorBaseline.Name, mw.Namespace,
 				)
 			}
@@ -211,19 +210,10 @@ func (o *CreateOptions) enrichMiddleware(ctx context.Context, cli sigs.Client, m
 		return nil
 	}
 
-	// Set the package namespace so that packages.Get* functions resolve Secrets
-	// from the correct namespace.
-	//
-	// 设置包命名空间，确保 packages 系列函数从正确的命名空间读取 Secret。
-	packages.SetDataNamespace(o.Config.PkgNamespace)
-
 	// List all enabled package Secrets in the package namespace.
 	//
 	// 列出包命名空间中所有已启用的包 Secret。
-	secrets, err := zeusk8s.GetSecrets(ctx, cli, o.Config.PkgNamespace, sigs.MatchingLabels{
-		zeusv1.LabelProject: saolaconsts.ProjectOpenSaola,
-		zeusv1.LabelEnabled: "true",
-	})
+	secrets, err := packages.ListEnabledSecrets(ctx, cli, o.Config.PkgNamespace)
 	if err != nil {
 		return fmt.Errorf("list package secrets: %w", err)
 	}
@@ -233,12 +223,12 @@ func (o *CreateOptions) enrichMiddleware(ctx context.Context, cli sigs.Client, m
 	//
 	// 遍历每个包，在其 MiddlewareBaseline 列表中查找名称匹配 mw.Spec.Baseline 的条目。
 	var (
-		matchedSecretName string
-		matchedBaseline   *zeusv1.MiddlewareBaseline
+		pkgSecret       *corev1.Secret
+		matchedBaseline *zeusv1.MiddlewareBaseline
 	)
 	for i := range secrets.Items {
 		secret := &secrets.Items[i]
-		baselines, bErr := packages.GetMiddlewareBaselines(ctx, cli, secret.Name)
+		baselines, _, bErr := packages.MiddlewareBaselinesFromSecret(secret)
 		if bErr != nil {
 			// A parse error in one package should not block the whole operation;
 			// log a warning and continue.
@@ -249,7 +239,7 @@ func (o *CreateOptions) enrichMiddleware(ctx context.Context, cli sigs.Client, m
 		}
 		for _, bl := range baselines {
 			if bl.Name == mw.Spec.Baseline {
-				matchedSecretName = secret.Name
+				pkgSecret = secret
 				matchedBaseline = bl
 				break
 			}
@@ -265,15 +255,6 @@ func (o *CreateOptions) enrichMiddleware(ctx context.Context, cli sigs.Client, m
 			mw.Spec.Baseline, o.Config.PkgNamespace)
 	}
 
-	// Retrieve the package Secret again (it is already cached by packages.Get) to
-	// read its labels for component and version.
-	//
-	// 重新获取包 Secret（已由 packages.Get 缓存）以读取 component 和 version label。
-	pkgSecret, err := zeusk8s.GetSecret(ctx, cli, matchedSecretName, o.Config.PkgNamespace)
-	if err != nil {
-		return fmt.Errorf("get package secret %s: %w", matchedSecretName, err)
-	}
-
 	// Initialize Labels map if the manifest did not include any labels.
 	//
 	// 如果 manifest 未携带任何 label，初始化 Labels map。
@@ -284,16 +265,18 @@ func (o *CreateOptions) enrichMiddleware(ctx context.Context, cli sigs.Client, m
 	// Set the four labels required by the opensaola reconciler.
 	//
 	// 设置 opensaola reconciler 所需的四个 label。
-	mw.Labels[zeusv1.LabelPackageName] = matchedSecretName
+	mw.Labels[zeusv1.LabelPackageName] = pkgSecret.Name
 	mw.Labels[zeusv1.LabelPackageVersion] = pkgSecret.Labels[zeusv1.LabelPackageVersion]
 	mw.Labels[zeusv1.LabelComponent] = pkgSecret.Labels[zeusv1.LabelComponent]
 	mw.Labels[saolaconsts.LabelDefinition] = mw.Spec.Baseline
 
-	// Auto-fill spec.operatorBaseline only when the user has not set it explicitly.
-	//
-	// 仅在用户未显式设置 spec.operatorBaseline 时才自动填充。
-	if mw.Spec.OperatorBaseline.Name == "" && matchedBaseline.Spec.OperatorBaseline.Name != "" {
-		mw.Spec.OperatorBaseline = matchedBaseline.Spec.OperatorBaseline
+	// Resolve the two fields independently, as the controller does.
+	// 两个字段分别补缺，保留清单已选定的资源类型和 Operator 基线。
+	if mw.Spec.OperatorBaseline.Name == "" {
+		mw.Spec.OperatorBaseline.Name = matchedBaseline.Spec.OperatorBaseline.Name
+	}
+	if mw.Spec.OperatorBaseline.GvkName == "" {
+		mw.Spec.OperatorBaseline.GvkName = matchedBaseline.Spec.OperatorBaseline.GvkName
 	}
 
 	// Print a summary of what was auto-completed so the user can verify.

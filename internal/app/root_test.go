@@ -133,3 +133,31 @@ func TestNewRootCmd_HelpAndCompletion(t *testing.T) {
 		})
 	}
 }
+
+func TestCommandGroupsRejectUnknownSubcommands(t *testing.T) {
+	for _, name := range []string{"get", "describe", "delete", "disable", "images", "package"} {
+		t.Run(name, func(t *testing.T) {
+			cmd := NewRootCmd()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetArgs([]string{name, "mistyped"})
+			if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "unknown command") {
+				t.Fatalf("expected unknown subcommand error, got %v", err)
+			}
+			cmd.SetArgs([]string{name})
+			if err := cmd.Execute(); err != nil || !strings.Contains(out.String(), "Usage:") {
+				t.Fatalf("parent command help failed: %v, %s", err, &out)
+			}
+		})
+	}
+}
+
+func TestMiddlewareAliasInEveryVerb(t *testing.T) {
+	root := NewRootCmd()
+	for _, verb := range []string{"get", "describe", "delete", "upgrade"} {
+		cmd, args, err := root.Find([]string{verb, "mid"})
+		if err != nil || len(args) != 0 || cmd.Name() != "middleware" {
+			t.Errorf("%s mid resolved to %s, args=%v, err=%v", verb, cmd.CommandPath(), args, err)
+		}
+	}
+}

@@ -45,8 +45,8 @@ func NewCmdUpgrade(cfg *config.Config) *cobra.Command {
 			`升级中间件包（Package Secret），或升级已部署的 Middleware / MiddlewareOperator 实例到新版本。
 
 包升级：
-  saola upgrade <pkg-dir>                          替换包 Secret
-  saola upgrade <pkg-dir> --wait 5m                替换并等待安装完成
+  saola upgrade <pkg-dir>                          创建或复用版本对应的包 Secret
+  saola upgrade <pkg-dir> --wait 5m                升级并等待安装完成
 
 实例升级：
   saola upgrade middleware <name> --to-version <v>  触发 Middleware 实例升级
@@ -54,8 +54,8 @@ func NewCmdUpgrade(cfg *config.Config) *cobra.Command {
 			`Upgrade a middleware package (Package Secret), or upgrade a deployed Middleware / MiddlewareOperator instance to a new version.
 
 Package upgrade:
-  saola upgrade <pkg-dir>                          Replace the package Secret
-  saola upgrade <pkg-dir> --wait 5m                Replace and wait for installation
+  saola upgrade <pkg-dir>                          Create or reuse the versioned package Secret
+  saola upgrade <pkg-dir> --wait 5m                Upgrade and wait for installation
 
 Instance upgrade:
   saola upgrade middleware <name> --to-version <v>  Trigger Middleware instance upgrade

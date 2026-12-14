@@ -17,6 +17,8 @@ limitations under the License.
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -47,17 +49,56 @@ func TestNew_Defaults(t *testing.T) {
 	}
 }
 
-// Setting KUBECONFIG env var should override Config.Kubeconfig.
-//
-// 设置 KUBECONFIG 环境变量后，应覆盖 Config.Kubeconfig。
-func TestNew_KubeconfigEnv(t *testing.T) {
-	t.Setenv("KUBECONFIG", "/tmp/test-kubeconfig")
+func TestKubeconfigPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, data string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("apiVersion: v1\nkind: Config\n"+data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	contexts := write("contexts", `current-context: live
+contexts:
+- name: live
+  context:
+    cluster: cluster
+    namespace: live
+- name: other
+  context:
+    cluster: cluster
+`)
+	cluster := write("clusters", `clusters:
+- name: cluster
+  cluster:
+    server: https://cluster.example
+`)
+	t.Setenv("KUBECONFIG", contexts+string(os.PathListSeparator)+cluster)
 	t.Setenv("SAOLA_NAMESPACE", "")
-	t.Setenv("SAOLA_PKG_NAMESPACE", "")
-
 	cfg := New()
-	if cfg.Kubeconfig != "/tmp/test-kubeconfig" {
-		t.Errorf("Kubeconfig: want %q, got %q", "/tmp/test-kubeconfig", cfg.Kubeconfig)
+	rest, err := cfg.KubernetesConfig().ClientConfig()
+	if err != nil || rest.Host != "https://cluster.example" {
+		t.Fatalf("merge context and cluster: config %v, error %v", rest, err)
+	}
+	for _, tc := range []struct {
+		context, env, manifest, flag, want string
+	}{
+		{context: "live", want: "live"},
+		{context: "other", want: "default"},
+		{context: "live", env: "qa", want: "qa"},
+		{env: "qa", manifest: "live", want: "live"},
+		{env: "qa", manifest: "live", flag: "dev", want: "dev"},
+	} {
+		cfg.Context, cfg.Namespace = tc.context, tc.env
+		got, err := cfg.ResolveNamespace(tc.flag, tc.manifest)
+		if err != nil || got != tc.want {
+			t.Errorf("resolve namespace for %+v: got %q, error %v", tc, got, err)
+		}
+	}
+	cfg.Kubeconfig = contexts
+	if _, err := cfg.KubernetesConfig().ClientConfig(); err == nil {
+		t.Fatal("--kubeconfig must select only the explicit file")
 	}
 }
 

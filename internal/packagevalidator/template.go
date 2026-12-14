@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"text/template"
 
@@ -98,6 +99,83 @@ func defaultTemplateValues() templateValues {
 	}
 }
 
+// Offline validation needs form submissions, including sample values for required
+// fields that an operator normally fills in when creating an instance.
+func necessaryInputs(fields map[string]any, path string) map[string]any {
+	out := make(map[string]any, len(fields))
+	for key, field := range fields {
+		fieldPath := path + "." + key
+		switch value := field.(type) {
+		case map[string]any:
+			out[key] = necessaryInputs(value, fieldPath)
+		case string:
+			if path == "" && key == "repository" && value == "" {
+				// Use the offline registry already supplied by defaultTemplateValues.
+				continue
+			}
+			var schema struct {
+				Type     string
+				Default  any
+				Required bool
+				Size     int
+			}
+			isVolumes := strings.HasPrefix(path, ".resource.") && key == "volumes"
+			if isVolumes && value == "" {
+				schema.Size = 1
+			} else if json.Unmarshal([]byte(value), &schema) != nil || (schema.Type == "" && !isVolumes) {
+				out[key] = value
+				continue
+			}
+			sample := schema.Default
+			if (sample == nil || sample == "") && schema.Required {
+				switch schema.Type {
+				case "int", "integer", "number":
+					sample = 1
+				case "boolean", "bool":
+					sample = false
+				default:
+					sample = "saola-validate"
+				}
+			}
+			if sample == nil {
+				sample = ""
+			}
+			// Legacy resource forms submit memory and volume sizes in Gi.
+			if strings.HasPrefix(fieldPath, ".resource.") &&
+				(strings.HasSuffix(fieldPath, ".limits.memory") || strings.HasSuffix(fieldPath, ".requests.memory") ||
+					(key == "size" && strings.HasSuffix(strings.ToLower(path), "volume"))) {
+				if n := fmt.Sprint(sample); n != "" {
+					if _, err := strconv.ParseFloat(n, 64); err == nil {
+						sample = n + "Gi"
+					}
+				}
+			}
+			if isVolumes && schema.Size > 0 {
+				// Bound allocations from form metadata when building offline samples.
+				volumes := make([]any, min(schema.Size, 1024))
+				for i := range volumes {
+					volumes[i] = map[string]any{"size": "1Gi", "storageClass": "standard"}
+				}
+				sample = volumes
+			}
+			out[key] = sample
+		default:
+			out[key] = field
+		}
+	}
+	return out
+}
+
+// RenderConfiguration renders an offline configuration with the same capabilities as package validation.
+func RenderConfiguration(text string, values, globe, necessary, parameters map[string]any) (string, error) {
+	context := defaultTemplateValues()
+	context.Values = values
+	context.Globe = globe
+	context.Necessary = necessary
+	context.Parameters = parameters
+	return renderTemplate(text, context)
+}
+
 func renderTemplate(text string, values templateValues) (string, error) {
 	tpl := template.New("package-validate").Option("missingkey=default")
 	includedNames := map[string]int{}
@@ -115,10 +193,15 @@ func renderTemplate(text string, values templateValues) (string, error) {
 	return buf.String(), nil
 }
 
+type missingRequiredValue struct{ message string }
+
+func (e *missingRequiredValue) Error() string { return e.message }
+
 func validationFuncMap() template.FuncMap {
 	funcs := sprig.TxtFuncMap()
 	delete(funcs, "env")
 	delete(funcs, "expandenv")
+	delete(funcs, "getHostByName")
 	funcs["toYaml"] = toYAML
 	funcs["fromYaml"] = fromYAML
 	funcs["fromYamlArray"] = fromYAMLArray
@@ -133,7 +216,7 @@ func validationFuncMap() template.FuncMap {
 	}
 	funcs["required"] = func(warn string, val any) (any, error) {
 		if isEmpty(val) {
-			return val, errors.New(warn)
+			return val, &missingRequiredValue{message: warn}
 		}
 		return val, nil
 	}

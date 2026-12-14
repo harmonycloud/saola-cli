@@ -78,16 +78,9 @@ func NewCmdDescribe(cfg *config.Config) *cobra.Command {
 //
 // 执行 describe 逻辑：获取单个对象并以 human-readable 格式输出 spec、status 和 conditions。
 func (o *DescribeOptions) Run(ctx context.Context) error {
-	ns := o.Namespace
-	if ns == "" {
-		ns = o.Config.Namespace
-	}
-	// Middleware resources default to the "default" namespace when no namespace is specified,
-	// matching kubectl behavior for namespaced resources.
-	//
-	// Middleware 资源在未指定 namespace 时默认使用 "default"，与 kubectl 对 namespaced 资源的行为一致。
-	if ns == "" {
-		ns = "default"
+	ns, err := o.Config.ResolveNamespace(o.Namespace, "")
+	if err != nil {
+		return err
 	}
 
 	cli := o.Client

@@ -97,7 +97,7 @@ func (o *ListOptions) Run(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("list middleware baselines: %w", err)
 		}
-		if len(baselines) == 0 {
+		if len(baselines) == 0 && !printer.IsStructured(o.Output) {
 			fmt.Fprintln(os.Stdout, "No middleware baselines found.")
 			return nil
 		}
@@ -110,7 +110,7 @@ func (o *ListOptions) Run(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("list operator baselines: %w", err)
 		}
-		if len(baselines) == 0 {
+		if len(baselines) == 0 && !printer.IsStructured(o.Output) {
 			fmt.Fprintln(os.Stdout, "No operator baselines found.")
 			return nil
 		}
@@ -123,7 +123,7 @@ func (o *ListOptions) Run(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("list action baselines: %w", err)
 		}
-		if len(baselines) == 0 {
+		if len(baselines) == 0 && !printer.IsStructured(o.Output) {
 			fmt.Fprintln(os.Stdout, "No action baselines found.")
 			return nil
 		}

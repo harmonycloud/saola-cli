@@ -90,6 +90,9 @@ func (o *UninstallOptions) Run(ctx context.Context) error {
 		}
 		return fmt.Errorf("get Secret: %w", err)
 	}
+	if err = checkPackageSecret(secret); err != nil {
+		return err
+	}
 
 	usages, err := findPackageUsages(ctx, cli, o.Name)
 	if err != nil {
@@ -103,7 +106,7 @@ func (o *UninstallOptions) Run(ctx context.Context) error {
 		return fmt.Errorf("package Secret %q is already deleting without the OpenSaola package finalizer; cleanup cannot be guaranteed", o.Name)
 	}
 	if secret.GetDeletionTimestamp() == nil {
-		patch := sigs.MergeFrom(secret.DeepCopy())
+		patch := sigs.MergeFromWithOptions(secret.DeepCopy(), sigs.MergeFromWithOptimisticLock{})
 		if !hasString(secret.Finalizers, finalizerPackageSecret) {
 			secret.Finalizers = append(secret.Finalizers, finalizerPackageSecret)
 		}
@@ -114,7 +117,7 @@ func (o *UninstallOptions) Run(ctx context.Context) error {
 		if err = cli.Patch(ctx, secret, patch); err != nil {
 			return fmt.Errorf("patch Secret finalizer: %w", err)
 		}
-		if err = cli.Delete(ctx, secret); err != nil && !apierrors.IsNotFound(err) {
+		if err = cli.Delete(ctx, secret, sigs.Preconditions{UID: &secret.UID, ResourceVersion: &secret.ResourceVersion}); err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("delete Secret: %w", err)
 		}
 	}

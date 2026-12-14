@@ -60,9 +60,9 @@ func NewCmdRun(cfg *config.Config) *cobra.Command {
 		Short: lang.T("触发一个 MiddlewareAction", "Trigger a MiddlewareAction"),
 		Long: lang.T(
 			`创建一个 MiddlewareAction CR，对指定 Middleware 实例触发一次性运维操作。
-Action 名称自动生成为 <baseline>-<unix时间戳> 以避免冲突。`,
+API Server 以 baseline 名称为前缀生成 Action 名称。`,
 			`Create a MiddlewareAction CR to trigger a one-off action against a Middleware instance.
-The action name is auto-generated as <baseline>-<unix-timestamp> to avoid conflicts.`,
+The API server generates an action name with the baseline as its prefix.`,
 		),
 		Example: `  # 执行备份操作 / Run a backup action
   saola action run --middleware my-redis --baseline redis-backup
@@ -77,7 +77,7 @@ The action name is auto-generated as <baseline>-<unix-timestamp> to avoid confli
 	cmd.Flags().StringVarP(&o.Namespace, "namespace", "n", "", lang.T("目标命名空间（默认使用配置中的命名空间）", "Target namespace (defaults to config namespace)"))
 	cmd.Flags().StringVar(&o.Middleware, "middleware", "", lang.T("关联的 Middleware 实例名（必填）", "Name of the Middleware instance to run the action against (required)"))
 	cmd.Flags().StringVar(&o.Baseline, "baseline", "", lang.T("MiddlewareActionBaseline 名称（必填）", "Name of the MiddlewareActionBaseline to use (required)"))
-	cmd.Flags().StringArrayVar(&o.Params, "params", nil, lang.T("key=value 格式的操作参数，可逗号分隔或重复使用", "Action parameters in key=value format, comma-separated or repeatable"))
+	cmd.Flags().StringArrayVar(&o.Params, "params", nil, lang.T("操作参数，可传 JSON 对象或 key=value，可重复使用", "Action parameters as a JSON object or key=value pairs (repeatable)"))
 	cmd.Flags().DurationVar(&o.Wait, "wait", 0, lang.T("等待操作完成（如 5m，0 表示不等待）", "Wait for the action to complete (e.g. 5m, 0 = don't wait)"))
 
 	_ = cmd.MarkFlagRequired("middleware")
@@ -89,15 +89,10 @@ The action name is auto-generated as <baseline>-<unix-timestamp> to avoid confli
 // Run executes the action run logic.
 // Run 执行 action run 的核心逻辑。
 func (o *RunOptions) Run(ctx context.Context) error {
-	ns := o.Namespace
-	if ns == "" {
-		ns = o.Config.Namespace
+	ns, err := o.Config.ResolveNamespace(o.Namespace, "")
+	if err != nil {
+		return err
 	}
-
-	// Build the action name: <baseline>-<unix-timestamp>.
-	//
-	// 自动生成 action 名称：<baseline>-<unix时间戳>，避免重名。
-	name := fmt.Sprintf("%s-%d", o.Baseline, time.Now().Unix())
 
 	// Parse params into a JSON map for spec.necessary.
 	//
@@ -109,8 +104,8 @@ func (o *RunOptions) Run(ctx context.Context) error {
 
 	action := &zeusv1.MiddlewareAction{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: ns,
+			GenerateName: o.Baseline + "-",
+			Namespace:    ns,
 		},
 		Spec: zeusv1.MiddlewareActionSpec{
 			MiddlewareName: o.Middleware,
@@ -141,48 +136,71 @@ func (o *RunOptions) Run(ctx context.Context) error {
 	if err = cli.Create(ctx, action); err != nil {
 		return fmt.Errorf("create MiddlewareAction: %w", err)
 	}
-	fmt.Fprintf(os.Stdout, "MiddlewareAction %s/%s created\n", ns, name)
+	fmt.Fprintf(os.Stdout, "MiddlewareAction %s/%s created\n", ns, action.Name)
 
 	if o.Wait > 0 {
 		fmt.Fprintf(os.Stdout, "Waiting up to %s for action to complete...\n", o.Wait)
 		waitCtx, cancel := context.WithTimeout(ctx, o.Wait)
 		defer cancel()
-		if err = waitForAction(waitCtx, cli, name, ns); err != nil {
+		if err = waitForAction(waitCtx, cli, action.Name, ns); err != nil {
 			return err
 		}
-		fmt.Fprintf(os.Stdout, "MiddlewareAction %s completed successfully\n", name)
+		fmt.Fprintf(os.Stdout, "MiddlewareAction %s completed successfully\n", action.Name)
 	}
 	return nil
 }
 
-// parseParams converts []string{"k1=v1", "k2=v2"} into a RawExtension JSON object.
-// parseParams 将 key=value 字符串列表转换为 RawExtension JSON 对象。
+// parseParams accepts full JSON objects or the existing comma-separated key=value syntax.
+// Scalar key=value inputs stay strings. Nested JSON objects and arrays retain their types.
 func parseParams(params []string) (runtime.RawExtension, error) {
 	if len(params) == 0 {
 		return runtime.RawExtension{}, nil
 	}
-
-	m := make(map[string]string, len(params))
-	for _, p := range params {
-		// Support both "key=value" and comma-separated "k1=v1,k2=v2".
-		for _, pair := range strings.Split(p, ",") {
-			pair = strings.TrimSpace(pair)
-			if pair == "" {
+	values := make(map[string]any)
+	for _, param := range params {
+		rest := strings.TrimSpace(param)
+		if strings.HasPrefix(rest, "{") {
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(rest), &fields); err != nil {
+				return runtime.RawExtension{}, fmt.Errorf("invalid JSON parameters: %w", err)
+			}
+			for key, field := range fields {
+				values[key] = field
+			}
+			continue
+		}
+		for rest != "" {
+			if strings.HasPrefix(rest, ",") {
+				rest = strings.TrimSpace(rest[1:])
 				continue
 			}
-			parts := strings.SplitN(pair, "=", 2)
-			if len(parts) != 2 {
-				return runtime.RawExtension{}, fmt.Errorf("invalid param %q: expected key=value", pair)
+			key, value, found := strings.Cut(rest, "=")
+			key = strings.TrimSpace(key)
+			if !found || key == "" || strings.Contains(key, ",") {
+				return runtime.RawExtension{}, fmt.Errorf("invalid parameter: expected key=value")
 			}
-			m[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
+			value = strings.TrimSpace(value)
+			if strings.HasPrefix(value, "{") || strings.HasPrefix(value, "[") {
+				var field json.RawMessage
+				decoder := json.NewDecoder(strings.NewReader(value))
+				if err := decoder.Decode(&field); err != nil {
+					return runtime.RawExtension{}, fmt.Errorf("invalid JSON in parameter %q: %w", key, err)
+				}
+				values[key] = field
+				rest = strings.TrimSpace(value[decoder.InputOffset():])
+				if rest != "" && rest[0] != ',' {
+					return runtime.RawExtension{}, fmt.Errorf("expected comma after parameter %q", key)
+				}
+			} else {
+				var scalar string
+				scalar, rest, _ = strings.Cut(value, ",")
+				values[key] = strings.TrimSpace(scalar)
+				rest = strings.TrimSpace(rest)
+			}
 		}
 	}
-
-	raw, err := json.Marshal(m)
-	if err != nil {
-		return runtime.RawExtension{}, err
-	}
-	return runtime.RawExtension{Raw: raw}, nil
+	data, err := json.Marshal(values)
+	return runtime.RawExtension{Raw: data}, err
 }
 
 // waitForAction polls until the MiddlewareAction reaches a terminal state.

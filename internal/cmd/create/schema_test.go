@@ -18,6 +18,8 @@ package create
 
 import (
 	"encoding/json"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -72,7 +74,10 @@ func TestParseNecessarySchema_Basic(t *testing.T) {
 		}),
 	}
 
-	schemas := ParseNecessarySchema(raw)
+	schemas, err := ParseNecessarySchema(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(schemas) != 3 {
 		t.Fatalf("expected 3 schemas, got %d", len(schemas))
 	}
@@ -98,7 +103,7 @@ func TestParseNecessarySchema_Basic(t *testing.T) {
 	if locale.Type != "enum" {
 		t.Errorf("locale.Type = %q, want %q", locale.Type, "enum")
 	}
-	if locale.Options != "en_US.UTF-8,zh_CN.UTF-8" {
+	if !slices.Equal(locale.Options, []string{"en_US.UTF-8", "zh_CN.UTF-8"}) {
 		t.Errorf("locale.Options = %q, want %q", locale.Options, "en_US.UTF-8,zh_CN.UTF-8")
 	}
 
@@ -143,7 +148,10 @@ func TestParseNecessarySchema_Nested(t *testing.T) {
 		},
 	}
 
-	schemas := ParseNecessarySchema(raw)
+	schemas, err := ParseNecessarySchema(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(schemas) != 3 {
 		t.Fatalf("expected 3 schemas, got %d", len(schemas))
 	}
@@ -155,7 +163,7 @@ func TestParseNecessarySchema_Nested(t *testing.T) {
 	if cpu.Type != "string" {
 		t.Errorf("cpu.Type = %q, want %q", cpu.Type, "string")
 	}
-	if cpu.Min != 0.1 {
+	if cpu.Min != "0.1" {
 		t.Errorf("cpu.Min = %v, want 0.1", cpu.Min)
 	}
 
@@ -173,11 +181,8 @@ func TestParseNecessarySchema_Nested(t *testing.T) {
 	}
 }
 
-// TestParseNecessarySchema_SkipEmpty verifies that empty string leaf nodes
-// are silently ignored (e.g. the "repository" field).
-//
-// TestParseNecessarySchema_SkipEmpty 验证空字符串叶子节点被静默忽略（如 "repository" 字段）。
-func TestParseNecessarySchema_SkipEmpty(t *testing.T) {
+// TestParseNecessarySchema_ImageRepository checks the standalone repository input.
+func TestParseNecessarySchema_ImageRepository(t *testing.T) {
 	raw := map[string]interface{}{
 		"repository": "",
 		"version": mustMarshal(map[string]interface{}{
@@ -186,12 +191,16 @@ func TestParseNecessarySchema_SkipEmpty(t *testing.T) {
 		}),
 	}
 
-	schemas := ParseNecessarySchema(raw)
-	if len(schemas) != 1 {
-		t.Fatalf("expected 1 schema (empty string skipped), got %d", len(schemas))
+	schemas, err := ParseNecessarySchema(raw)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if fieldByPath(schemas, "repository") != nil {
-		t.Error("'repository' should have been skipped")
+	if len(schemas) != 2 {
+		t.Fatalf("got %d fields", len(schemas))
+	}
+	field := fieldByPath(schemas, "repository")
+	if field == nil || !field.Required || field.Default != "" {
+		t.Fatalf("missing image repository prompt: %+v", field)
 	}
 }
 
@@ -202,14 +211,17 @@ func TestParseNecessarySchema_SkipEmpty(t *testing.T) {
 func TestParseNecessarySchema_SkipInvalidJSON(t *testing.T) {
 	raw := map[string]interface{}{
 		"notjson": "just a plain string",
-		"partial": `{"type":`,
+
 		"version": mustMarshal(map[string]interface{}{
 			"type":  "version",
 			"label": "version",
 		}),
 	}
 
-	schemas := ParseNecessarySchema(raw)
+	schemas, err := ParseNecessarySchema(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(schemas) != 1 {
 		t.Fatalf("expected 1 schema, got %d", len(schemas))
 	}
@@ -238,7 +250,10 @@ func TestParseNecessarySchema_Password(t *testing.T) {
 		}),
 	}
 
-	schemas := ParseNecessarySchema(raw)
+	schemas, err := ParseNecessarySchema(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(schemas) != 1 {
 		t.Fatalf("expected 1 schema, got %d", len(schemas))
 	}
@@ -272,7 +287,10 @@ func TestParseNecessarySchema_SortedOutput(t *testing.T) {
 		"middle": mustMarshal(map[string]interface{}{"type": "string", "label": "M"}),
 	}
 
-	schemas := ParseNecessarySchema(raw)
+	schemas, err := ParseNecessarySchema(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(schemas) != 3 {
 		t.Fatalf("expected 3, got %d", len(schemas))
 	}
@@ -378,20 +396,18 @@ func TestBuildNecessaryValues_RoundTrip(t *testing.T) {
 	// Step 2: parse schemas to discover all required fields.
 	//
 	// 第二步：解析 schema 以发现所有必填字段。
-	schemas := ParseNecessarySchema(necessary)
+	schemas, err := ParseNecessarySchema(necessary)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Expect: version, resource.postgresql.limits.cpu, resource.postgresql.limits.memory
 	// "repository" must be absent.
 	//
 	// 预期：version、resource.postgresql.limits.cpu、resource.postgresql.limits.memory。
 	// "repository" 必须缺失。
-	if len(schemas) != 3 {
-		t.Fatalf("expected 3 schemas, got %d", len(schemas))
-	}
-	for _, s := range schemas {
-		if s.Path == "repository" {
-			t.Error("'repository' should not appear in parsed schemas")
-		}
+	if len(schemas) != 4 || fieldByPath(schemas, "repository") == nil {
+		t.Fatalf("expected a repository and three schema fields: %v", schemas)
 	}
 
 	// Step 3: simulate user filling in values (using defaults where available).
@@ -438,5 +454,30 @@ func TestBuildNecessaryValues_RoundTrip(t *testing.T) {
 	}
 	if limits["memory"] != "test-value" {
 		t.Errorf("limits.memory = %v, want %q", limits["memory"], "test-value")
+	}
+}
+
+func TestNecessaryFieldInputTypes(t *testing.T) {
+	fields, err := ParseNecessarySchema(map[string]any{"serviceType": `{"type":"enum","options":["ClusterIP","NodePort"]}`, "replicas": `{"type":"int","min":"0","max":3,"required":true}`, "metrics": `{"type":"boolean","default":false}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(fieldByPath(fields, "serviceType").Options, []string{"ClusterIP", "NodePort"}) {
+		t.Fatal("lost enum options")
+	}
+	n := fieldByPath(fields, "replicas")
+	for _, in := range []string{"-1", "4", "0.5", ""} {
+		if _, err := n.inputValue(in); err == nil {
+			t.Errorf("accepted invalid integer %q", in)
+		}
+	}
+	if v, err := n.inputValue("1"); err != nil || v != int64(1) {
+		t.Fatalf("integer: %v (%v)", v, err)
+	}
+	if v, err := fieldByPath(fields, "metrics").inputValue("false"); err != nil || v != false {
+		t.Fatalf("boolean: %v (%v)", v, err)
+	}
+	if _, err := ParseNecessarySchema(map[string]any{"broken": `{"type":`}); err == nil || !strings.Contains(err.Error(), "broken") {
+		t.Errorf("expected path for malformed field: %v", err)
 	}
 }

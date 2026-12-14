@@ -27,8 +27,6 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -67,7 +65,7 @@ func (c *Client) Get() (client.Client, error) {
 		return c.inner, nil
 	}
 
-	restCfg, err := c.buildRestConfig()
+	restCfg, err := c.cfg.KubernetesConfig().ClientConfig()
 	if err != nil {
 		return nil, fmt.Errorf("build rest config: %w", err)
 	}
@@ -95,19 +93,4 @@ func (c *Client) Get() (client.Client, error) {
 	}
 	c.inner = cli
 	return cli, nil
-}
-
-func (c *Client) buildRestConfig() (*rest.Config, error) {
-	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
-	if c.cfg.Kubeconfig != "" {
-		loadingRules.ExplicitPath = c.cfg.Kubeconfig
-	}
-
-	overrides := &clientcmd.ConfigOverrides{}
-	if c.cfg.Context != "" {
-		overrides.CurrentContext = c.cfg.Context
-	}
-
-	kubeConfig := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, overrides)
-	return kubeConfig.ClientConfig()
 }

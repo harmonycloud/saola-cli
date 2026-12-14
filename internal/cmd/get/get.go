@@ -41,7 +41,7 @@ func NewCmdGet(cfg *config.Config) *cobra.Command {
 			`获取或列出集群中的各类资源。
 
 支持的资源类型：
-  middleware  (别名: mw)   — Middleware 资源
+  middleware  (别名: mw, mid)   — Middleware 资源
   operator    (别名: op)   — MiddlewareOperator 资源
   action      (别名: act)  — MiddlewareAction 资源
   baseline    (别名: bl)   — Middleware/Operator Baseline
@@ -50,7 +50,7 @@ func NewCmdGet(cfg *config.Config) *cobra.Command {
 			`Get or list resources in the cluster.
 
 Supported resource types:
-  middleware  (alias: mw)   — Middleware resources
+  middleware  (aliases: mw, mid)   — Middleware resources
   operator    (alias: op)   — MiddlewareOperator resources
   action      (alias: act)  — MiddlewareAction resources
   baseline    (alias: bl)   — Middleware/Operator baselines
@@ -97,7 +97,7 @@ func newGetMiddleware(cfg *config.Config) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:     "middleware [name]",
-		Aliases: []string{"mw"},
+		Aliases: []string{"mw", "mid"},
 		Short:   lang.T("列出或获取 Middleware 资源", "List or get Middleware resources"),
 		Long: lang.T(
 			`列出命名空间内的所有 Middleware 资源，或按名称获取单个资源。
@@ -110,6 +110,7 @@ Use -A / --all-namespaces to list across all namespaces.`,
   saola get middleware my-redis
   saola get middleware my-redis -o yaml
   saola get middleware -A -o json`,
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) > 0 {
 				o.Name = args[0]
@@ -145,6 +146,7 @@ Use -o yaml/json for full resource output.`,
   saola get op
   saola get operator redis-operator -n my-ns
   saola get operator -A -o yaml`,
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) > 0 {
 				o.Name = args[0]
@@ -181,6 +183,7 @@ Use -A / --all-namespaces to list across all namespaces.`,
   saola get action my-action-1234567890
   saola get action my-action-1234567890 -o yaml
   saola get action -A`,
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) > 0 {
 				o.Name = args[0]
@@ -225,6 +228,7 @@ Use --kind to specify the baseline type (middleware or operator).`,
   saola get bl --package redis-v1 --kind operator
   saola get baseline default --package redis-v1
   saola get baseline default --package redis-v1 --kind operator -o yaml`,
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) > 0 {
 				// Single baseline get.
@@ -291,6 +295,7 @@ Use saola package inspect <name> to unpack and inspect package contents. Support
   saola get package redis-v1
   saola get package redis-v1 -o yaml
   saola package inspect redis-v1`,
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) > 0 {
 				// Get metadata for a single package.

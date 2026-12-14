@@ -7,7 +7,7 @@ This guide covers unit testing, building, end-to-end (E2E) testing, and CI check
 ## 1. Unit Tests
 
 ```bash
-# Run all unit tests
+# Run Go tests and E2E cleanup regressions
 make test
 
 # Run a specific package with verbose output
@@ -17,7 +17,7 @@ go test ./internal/printer/... -v
 go test ./internal/lang/... -v
 ```
 
-### Package Coverage Matrix
+### Tests by package
 
 | Package | Has Tests | Notes |
 |---------|-----------|-------|
@@ -51,7 +51,12 @@ go test ./internal/lang/... -v
 | `internal/cmd/resource` | Yes | Resource command |
 | `internal/cmd/run` | Yes | Run command |
 | `internal/cmd/version` | Yes | Version command |
-| `cmd/saola` | No | Main entrypoint |
+| `internal/cmd/disable` | Yes | Disable a package |
+| `internal/cmd/images` | Yes | Image commands |
+| `internal/images` | Yes | Image discovery and export |
+| `internal/packagevalidator` | Yes | Local package validation |
+| `internal/cmd/validate` | No | Command wrapper. Validation logic is tested in internal/cmd/pkgcmd. |
+| `cmd/saola` | Yes | Exit codes, upgrade waits and table output |
 
 ## 2. Build
 
@@ -63,206 +68,65 @@ make build
 ./bin/saola version
 ```
 
-Expected output:
+The build reports the following version information.
 
 ```
-Version: v0.1.0
+Version: <git-describe>
 Git Commit: <commit-hash>
 Build Date: <timestamp>
 ```
 
-## 3. E2E Test Procedure
+## 3. E2E on a disposable cluster
 
-### Automatic Operator Rebuild
-
-The E2E script can automatically rebuild and redeploy the opensaola operator before running tests. Set `OPENSAOLA_DIR` to the opensaola project path:
+`make test` uses a loopback Kubernetes API and temporary command stubs to check exit codes, upgrade waits, the `UPGRADE` column, waits for server-named Actions and script cleanup. These checks also run individually without a cluster.
 
 ```bash
-OPENSAOLA_DIR=../opensaola PKG_DIR=../dataservice-baseline/clickhouse ./scripts/e2e-test.sh
+go test ./cmd/saola -count=1 -v
+go test ./internal/cmd/action -run '^TestActionRunWait$' -count=1 -v
+bash hack/e2e-cleanup_test.sh
 ```
 
-If `OPENSAOLA_DIR` is not set or the directory doesn't exist, the script will skip operator rebuild and assume it's already deployed.
-
-Environment variables:
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `OPENSAOLA_DIR` | `../opensaola` | Path to opensaola project (for auto-rebuild) |
-| `OPERATOR_IMG` | `opensaola:latest` | Operator image tag |
-| `PKG_DIR` | (required) | Middleware package directory |
-| `PKG_NS` | `middleware-operator` | Package namespace |
-| `NS` | `e2e-test` | Test namespace |
-
-### Prerequisites
-
-1. **Deploy opensaola operator**:
-   ```bash
-   cd ../opensaola
-   make docker-build IMG=opensaola:test
-   make install
-   make deploy IMG=opensaola:test
-   kubectl wait --for=condition=available --timeout=120s deploy/opensaola-controller-manager -n opensaola-system
-   ```
-   For detailed instructions, see the [opensaola Testing Guide](https://gitee.com/opensaola/opensaola/blob/master/docs/testing-guide.md#build-and-deploy-for-testing).
-
-2. **A middleware package directory** (e.g., `../dataservice-baseline/clickhouse`)
-
-3. **kubectl** configured with cluster access
-
-### Environment Setup
+`make test-e2e` modifies the current cluster. Use a disposable cluster, confirm the kubectl context, and make sure the CLI uses the same kubeconfig. Prepare Bash, kubectl, jq, a running OpenSaola controller and images available to the nodes. The default two-shard, two-replica ClickHouse sample requires the `standard` storage class and a reachable ZooKeeper service at `zookeeper.zoo1ns`.
 
 ```bash
-SAOLA=./bin/saola
-PKG_DIR=/path/to/dataservice-baseline/clickhouse
-PKG_NS=middleware-operator
-NS=e2e-test
-
-# Build the CLI
-make build
+kubectl config current-context
+kubectl get storageclass standard
+kubectl -n zoo1ns get service zookeeper
+PKG_DIR=../dataservice-baseline/clickhouse make test-e2e
 ```
 
-### Step 1: Create Namespaces
+| Variable | Default behavior |
+|---|---|
+| `PKG_DIR` | Required. Supply a package directory matching the samples. |
+| `SAOLA` | Build and use `./bin/saola`. Set another path to use a prebuilt CLI. |
+| `OPENSAOLA_DIR` | Use the deployed controller. Set a source directory to build the image, install CRDs and deploy the controller. |
+| `OPERATOR_IMG` | Use `opensaola:latest` for controller builds. Make sure the nodes can access it. |
+| `PKG_NS` / `NS` | Place the package in `middleware-operator` and instances in `e2e-test`. |
+| `PKG_NAME` | Generate `saola-e2e-<timestamp>-<pid>`. Refuse installation if a Secret with that name already exists. |
+| `SAMPLES` | Read both ClickHouse samples from `./docs/e2e-samples`. Point to an empty directory to test only package operations and command output. |
+| `EXPECTED_CH_PODS` | Expect at least four ClickHouse pods. |
 
-```bash
-kubectl create namespace $PKG_NS --dry-run=client -o yaml | kubectl apply -f -
-kubectl create namespace $NS --dry-run=client -o yaml | kubectl apply -f -
-```
+### What a passing run means
 
-### Step 2: Build Package
+1. The package becomes enabled. The script checks its contents and baselines, rewrites sample namespaces and package labels in memory, and creates the MO and MID. Creation fails if an instance with that name already exists.
+2. The MO Deployment rolls out, the MID becomes available and ClickHouseInstallation reaches `Completed`. A temporary table tests SQL writes and reads in one session.
+3. The CLI runs `upgrade --to-version <current-package-version> --wait 5m` for each created MO and MID. The script verifies the UID, package name, version, cleared upgrade markers and the current generation's `Updating=True` with `reason=UpdatingSuccess`. This tests republication of one version. A cross-version test requires separate source and target packages.
+4. The script checks output formats and expected failures. On exit, the script checks each UID before removing an object it created. It deletes the MID and waits for its ClickHouseInstallation to disappear before deleting the MO. It then runs `saola uninstall --wait 5m`. A changed UID, timeout or cleanup error stops further cleanup and returns a nonzero exit code, preserving any earlier test failure.
 
-```bash
-$SAOLA build $PKG_DIR
-```
-
-### Step 3: Install Package
-
-```bash
-$SAOLA install $PKG_DIR --pkg-namespace $PKG_NS
-```
-
-### Step 4: Verify Package Installation
-
-```bash
-# List installed packages
-$SAOLA get package --pkg-namespace $PKG_NS
-
-# Inspect package contents
-$SAOLA inspect <pkg-name> --pkg-namespace $PKG_NS
-
-# List baselines from package
-$SAOLA get baseline --package <pkg-name> --pkg-namespace $PKG_NS
-
-# Filter baselines by kind
-$SAOLA get baseline --package <pkg-name> --kind operator --pkg-namespace $PKG_NS
-```
-
-Replace `<pkg-name>` with the actual package name from `get package` output (e.g., `clickhouse-0.25.5-1.0.0`).
-
-### Step 5: Install ClickHouse CRDs
-
-```bash
-kubectl apply -f $PKG_DIR/crds/
-```
-
-### Step 6: Create MiddlewareOperator
-
-```bash
-kubectl apply -f docs/e2e-samples/clickhouse-operator.yaml
-```
-
-### Step 7: Verify Operator
-
-```bash
-# Watch operator status
-kubectl get mo -n $NS -w
-
-# List operators via saola
-$SAOLA get operator -n $NS
-
-# Describe operator details
-$SAOLA describe operator clickhouse-operator -n $NS
-
-# Verify operator deployment and pods
-kubectl get deploy -n $NS
-kubectl get pods -n $NS
-```
-
-Wait until the operator reaches the `Running` state.
-
-### Step 8: Create Middleware Instance
-
-```bash
-kubectl apply -f docs/e2e-samples/clickhouse-middleware.yaml
-```
-
-### Step 9: Verify Middleware
-
-```bash
-# Watch middleware status
-kubectl get mid -n $NS -w
-
-# List middleware via saola
-$SAOLA get middleware -n $NS
-
-# Describe middleware details
-$SAOLA describe middleware my-clickhouse -n $NS
-
-# Verify pods and ClickHouseInstallation CR
-kubectl get pods -n $NS
-kubectl get chi -n $NS
-```
-
-Wait until the middleware reaches the `Running` state.
-
-### Step 10: Test Output Formats
-
-```bash
-# Aggregate view
-$SAOLA get all -n $NS
-
-# YAML output
-$SAOLA get middleware -n $NS -o yaml
-
-# JSON output
-$SAOLA get middleware -n $NS -o json
-
-# Wide output
-$SAOLA get operator -n $NS -o wide
-```
-
-### Step 11: Delete Lifecycle
-
-```bash
-# Delete middleware
-$SAOLA delete middleware my-clickhouse -n $NS
-# Wait and verify
-sleep 30
-kubectl get mid -n $NS   # should be empty
-kubectl get pods -n $NS  # middleware pods should be gone
-
-# Delete operator
-$SAOLA delete operator clickhouse-operator -n $NS
-sleep 15
-kubectl get mo -n $NS    # should be empty
-
-# Uninstall package
-$SAOLA uninstall $PKG_NAME --pkg-namespace $PKG_NS --wait 5m
-kubectl get secret "$PKG_NAME" -n "$PKG_NS"  # should be NotFound after uninstall completes
-
-# Remove test namespace
-kubectl delete namespace $NS
-```
+Look for `saola-cli E2E TEST PASSED` and exit code 0. Check `SKIP` lines for missing samples and skipped instance steps. Namespaces, CRDs, controllers and external dependencies remain. If installation stopped before recording a UID, check the package name in the log before handling any leftover resources.
 
 ## 4. CI Checks
 
-Run the following before submitting a PR:
-
 ```bash
-make lint     # go vet (basic correctness checks)
-make test     # unit tests
-make build    # verify compilation
+make lint
+make test
+bash hack/release-metadata_test.sh
+go test -race ./... -count=1
+golangci-lint run
+make build
 ```
 
-All three commands must pass with zero errors.
+CI runs cleanup regressions and the Go race detector without a cluster. Run `make test-e2e` separately on a real test cluster.
 
 ## 5. Troubleshooting
 
@@ -271,5 +135,6 @@ All three commands must pass with zero errors.
 | `make build` fails with missing module | Dependency not fetched | Run `make tidy` first |
 | `saola get package` returns empty | Package not installed or wrong namespace | Check `--pkg-namespace` flag |
 | Operator stuck in `Pending` | CRDs not installed | Run `kubectl apply -f $PKG_DIR/crds/` |
-| Middleware stuck in `Pending` | Operator not ready | Wait for operator to reach `Running` state |
+| Middleware stuck in `Pending` | Operator not ready | Check MO state `Available` and its Deployment rollout |
+| `Cleanup incomplete` | Changed UID, pending deletion or package still in use | Check the namespace, instance, operator logs and package name. Keep the operator running until finalization completes. |
 | `connection refused` errors | kubeconfig not set | Check `KUBECONFIG` env var or `--kubeconfig` flag |
