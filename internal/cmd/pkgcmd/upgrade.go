@@ -17,18 +17,25 @@ limitations under the License.
 package pkgcmd
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"time"
 
+	v1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/saola-cli/internal/client"
 	"github.com/harmonycloud/saola-cli/internal/config"
+	"github.com/harmonycloud/saola-cli/internal/consts"
 	"github.com/harmonycloud/saola-cli/internal/lang"
 	"github.com/harmonycloud/saola-cli/internal/packager"
+	"github.com/harmonycloud/saola-cli/internal/packages"
 	"github.com/harmonycloud/saola-cli/internal/waiter"
 	"github.com/spf13/cobra"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/client-go/util/retry"
 	sigs "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -56,8 +63,10 @@ func NewCmdUpgrade(cfg *config.Config) *cobra.Command {
 		Use:   "upgrade <pkg-dir>",
 		Short: lang.T("升级已有的中间件包", "Upgrade an existing middleware package"),
 		Long: lang.T(
-			`用本地目录的新内容替换包 Secret，先删除旧 Secret 再以更新后的数据重新创建。`,
-			`Replace the package Secret with new content from the local directory. The existing Secret is deleted and re-created with updated data.`,
+			`按包版本创建 Secret，由 Operator 切换已启用的包。同名同内容会复用已有包。
+内容变化时，请更新 metadata.yaml 的 version 并使用新的 Secret 名称。`,
+			`Create a versioned package Secret and let the operator activate it. Repeated upgrades reuse identical package contents.
+For changed contents, bump version in metadata.yaml and use a new Secret name.`,
 		),
 		Example: `  saola package upgrade ./my-redis
   saola package upgrade ./my-redis --name redis-custom
@@ -74,9 +83,7 @@ func NewCmdUpgrade(cfg *config.Config) *cobra.Command {
 	return cmd
 }
 
-// Run executes the upgrade logic: pack, delete old Secret, create new Secret, optionally wait.
-//
-// 执行升级逻辑：打包、删除旧 Secret、创建新 Secret，可选等待安装完成。
+// Run requests activation of the target package version and optionally waits for it.
 func (o *UpgradeOptions) Run(ctx context.Context) error {
 	fmt.Fprintf(os.Stdout, "Validating package directory %s ...\n", o.PkgDir)
 	if err := validatePackageDir(o.PkgDir); err != nil {
@@ -98,25 +105,27 @@ func (o *UpgradeOptions) Run(ctx context.Context) error {
 		}
 	}
 
-	// Delete the existing Secret if present (Immutable Secrets cannot be updated in-place).
-	//
-	// 如果存在旧 Secret 则先删除（不可变 Secret 无法原地更新）。
-	existing := secret.DeepCopy()
-	getErr := cli.Get(ctx, sigs.ObjectKey{Name: secret.Name, Namespace: secret.Namespace}, existing)
-	if getErr != nil && !apierrors.IsNotFound(getErr) {
-		return fmt.Errorf("check existing Secret: %w", getErr)
-	}
-	if getErr == nil {
-		if err = cli.Delete(ctx, existing); err != nil {
-			return fmt.Errorf("delete existing Secret: %w", err)
+	// Re-read state when another upgrade creates or updates the same target first.
+	err = retry.OnError(retry.DefaultBackoff, func(err error) bool {
+		return apierrors.IsAlreadyExists(err) || apierrors.IsConflict(err)
+	}, func() error {
+		existing := &corev1.Secret{}
+		err := cli.Get(ctx, sigs.ObjectKeyFromObject(secret), existing)
+		if apierrors.IsNotFound(err) {
+			return createPackageVersion(ctx, cli, secret)
 		}
-		fmt.Fprintf(os.Stdout, "Deleted existing Secret %s/%s\n", secret.Namespace, secret.Name)
+		if err != nil {
+			return err
+		}
+		if isStagedPackage(existing) {
+			return resumePackageVersion(ctx, cli, existing, secret)
+		}
+		return reusePackageSecret(ctx, cli, existing, secret)
+	})
+	if err != nil {
+		return fmt.Errorf("upgrade package %s/%s: %w", secret.Namespace, secret.Name, err)
 	}
-
-	if err = cli.Create(ctx, secret); err != nil {
-		return fmt.Errorf("create Secret: %w", err)
-	}
-	fmt.Fprintf(os.Stdout, "Secret %s/%s created (upgraded to %s@%s)\n", secret.Namespace, secret.Name, meta.Name, meta.Version)
+	fmt.Fprintf(os.Stdout, "Package %s@%s uses Secret %s/%s\n", meta.Name, meta.Version, secret.Namespace, secret.Name)
 
 	// Optionally wait for the operator to complete installation.
 	//
@@ -129,6 +138,64 @@ func (o *UpgradeOptions) Run(ctx context.Context) error {
 			return err
 		}
 		fmt.Fprintf(os.Stdout, "Package %s installed successfully\n", secret.Name)
+	}
+	return nil
+}
+
+func reusePackageSecret(ctx context.Context, cli sigs.Client, existing, desired *corev1.Secret) error {
+	if err := checkPackageSecret(existing); err != nil {
+		return err
+	}
+	if existing.DeletionTimestamp != nil {
+		return fmt.Errorf("Secret %q is being deleted", existing.Name)
+	}
+	if _, uninstall := existing.Annotations[v1.LabelUnInstall]; uninstall {
+		return fmt.Errorf("package %q has a pending uninstall", existing.Name)
+	}
+	for _, label := range []string{v1.LabelComponent, v1.LabelPackageVersion, v1.LabelPackageName} {
+		if value := existing.Labels[label]; value != "" && value != desired.Labels[label] {
+			return fmt.Errorf("Secret %q belongs to a different package (%s=%q); use the default versioned name or an unused --name", existing.Name, label, value)
+		}
+	}
+	if msg := existing.Annotations[v1.AnnotationInstallError]; msg != "" {
+		return fmt.Errorf("operator reported an installation failure: %s; publish corrected contents with a new metadata.yaml version and Secret name", msg)
+	}
+
+	if err := checkPackageContents(existing, desired); err != nil {
+		return err
+	}
+
+	_, installing := existing.Annotations[v1.LabelInstall]
+	if installing || existing.Labels[v1.LabelEnabled] == "true" {
+		return nil
+	}
+	if err := checkVersionName(ctx, cli, desired); err != nil {
+		return err
+	}
+	patch := sigs.MergeFromWithOptions(existing.DeepCopy(), sigs.MergeFromWithOptimisticLock{})
+	if existing.Annotations == nil {
+		existing.Annotations = make(map[string]string)
+	}
+	existing.Annotations[v1.LabelInstall] = "true"
+	return cli.Patch(ctx, existing, patch)
+}
+
+func checkPackageContents(existing, desired *corev1.Secret) error {
+	release, newRelease := existing.Data[consts.Release], desired.Data[consts.Release]
+	if !bytes.Equal(release, newRelease) {
+		// A checkout, repack, or a different compressor can change the archive
+		// bytes. Compare the same file paths and contents the operator reads.
+		oldFiles, err := packages.ReadArchiveFiles(release)
+		if err != nil {
+			return fmt.Errorf("read existing package contents: %w", err)
+		}
+		newFiles, err := packages.ReadArchiveFiles(newRelease)
+		if err != nil {
+			return fmt.Errorf("read local package contents: %w", err)
+		}
+		if !maps.EqualFunc(oldFiles, newFiles, bytes.Equal) {
+			return fmt.Errorf("Secret %q already contains different package contents; bump version in metadata.yaml and use the default versioned name or a new --name", existing.Name)
+		}
 	}
 	return nil
 }

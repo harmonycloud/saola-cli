@@ -42,12 +42,12 @@ func NewCmdDelete(cfg *config.Config) *cobra.Command {
 			`按资源类型和名称删除集群中的资源。
 
 支持的资源类型：
-  middleware  (别名: mw)  — 删除 Middleware 资源
+  middleware  (别名: mw, mid)  — 删除 Middleware 资源
   operator    (别名: op)  — 删除 MiddlewareOperator 资源`,
 			`Delete a resource from the cluster by type and name.
 
 Supported resource types:
-  middleware  (alias: mw)  — Delete a Middleware resource
+  middleware  (aliases: mw, mid)  — Delete a Middleware resource
   operator    (alias: op)  — Delete a MiddlewareOperator resource`,
 		),
 	}
@@ -72,7 +72,7 @@ func newDeleteMiddleware(cfg *config.Config) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:     "middleware <name>",
-		Aliases: []string{"mw"},
+		Aliases: []string{"mw", "mid"},
 		Short:   lang.T("删除 Middleware 资源", "Delete a Middleware resource"),
 		Long: lang.T(
 			`按名称删除 Middleware 资源，资源不存在时静默跳过。

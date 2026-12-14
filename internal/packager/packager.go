@@ -81,6 +81,21 @@ func (m *Metadata) Validate() error {
 //
 // 预期目录结构见上。TAR 根目录前缀设置为 "<name>-<version>/"，以便 opensaola 的 ReadTarInfo 正确剥离首层路径。
 func PackDir(dir string) (data []byte, meta *Metadata, err error) {
+	return PackDirForOutput(dir, "")
+}
+
+// PackDirForOutput also skips an explicit build destination inside the source tree.
+func PackDirForOutput(dir, output string) (data []byte, meta *Metadata, err error) {
+	if output != "" {
+		output, err = filepath.Abs(output)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	dir, err = filepath.Abs(dir)
+	if err != nil {
+		return nil, nil, err
+	}
 	// 1. Read and validate metadata.
 	metaPath := filepath.Join(dir, "metadata.yaml")
 	metaBytes, err := os.ReadFile(metaPath)
@@ -107,7 +122,7 @@ func PackDir(dir string) (data []byte, meta *Metadata, err error) {
 		// Skip hidden entries (.git, .DS_Store, .gitignore, etc.).
 		//
 		// 跳过隐藏条目（.git、.DS_Store、.gitignore 等）。
-		if d.Name() != "." && d.Name()[0] == '.' {
+		if path != dir && d.Name()[0] == '.' {
 			if d.IsDir() {
 				return fs.SkipDir
 			}
@@ -117,6 +132,9 @@ func PackDir(dir string) (data []byte, meta *Metadata, err error) {
 		//
 		// 跳过目录（TAR 只存普通文件）。
 		if d.IsDir() {
+			return nil
+		}
+		if filepath.Ext(d.Name()) == ".pkg" || path == output {
 			return nil
 		}
 

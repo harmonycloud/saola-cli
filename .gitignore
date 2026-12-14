@@ -1,6 +1,6 @@
 # Binaries
 bin/
-saola
+/saola
 *.exe
 
 # Dependencies

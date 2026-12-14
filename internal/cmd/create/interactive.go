@@ -24,7 +24,6 @@ import (
 	"os"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/huh"
@@ -71,6 +70,7 @@ type baselineEntry struct {
 	// Baseline is the full MiddlewareBaseline object.
 	// Baseline 是完整的 MiddlewareBaseline 对象。
 	Baseline *zeusv1.MiddlewareBaseline
+	Metadata *packages.Metadata
 }
 
 // operatorBaselineEntry holds summary information about a discovered MiddlewareOperatorBaseline
@@ -111,8 +111,8 @@ type operatorBaselineEntry struct {
 //
 // valueCollector 将点分隔字段路径与 huh 表单写入用户答案的字符串变量指针配对。
 type valueCollector struct {
-	path string
-	ptr  *string
+	schema *FieldSchema
+	ptr    *string
 }
 
 // RunInteractive runs the interactive resource creation flow.
@@ -166,12 +166,7 @@ func runInteractiveMiddleware(ctx context.Context, cfg *config.Config, cli sigs.
 	//
 	// 步骤 1：从所有已安装的启用包中发现可用的 baseline。
 	// ----------------------------------------------------------------
-	packages.SetDataNamespace(cfg.PkgNamespace)
-
-	secrets, err := zeusk8s.GetSecrets(ctx, cli, cfg.PkgNamespace, sigs.MatchingLabels{
-		zeusv1.LabelProject: saolaconsts.ProjectOpenSaola,
-		zeusv1.LabelEnabled: "true",
-	})
+	secrets, err := packages.ListEnabledSecrets(ctx, cli, cfg.PkgNamespace)
 	if err != nil {
 		return fmt.Errorf("list package secrets: %w", err)
 	}
@@ -179,7 +174,7 @@ func runInteractiveMiddleware(ctx context.Context, cfg *config.Config, cli sigs.
 	var entries []baselineEntry
 	for i := range secrets.Items {
 		secret := &secrets.Items[i]
-		baselines, bErr := packages.GetMiddlewareBaselines(ctx, cli, secret.Name)
+		baselines, metadata, bErr := packages.MiddlewareBaselinesFromSecret(secret)
 		if bErr != nil {
 			fmt.Fprintf(os.Stderr, "warning: skip package %s: %v\n", secret.Name, bErr)
 			continue
@@ -196,6 +191,7 @@ func runInteractiveMiddleware(ctx context.Context, cfg *config.Config, cli sigs.
 				PackageVersion:    secret.Labels[zeusv1.LabelPackageVersion],
 				Component:         secret.Labels[zeusv1.LabelComponent],
 				Baseline:          bl,
+				Metadata:          metadata,
 			})
 		}
 	}
@@ -363,7 +359,10 @@ func runInteractiveMiddleware(ctx context.Context, cfg *config.Config, cli sigs.
 	var fields []huh.Field
 
 	if len(necessaryRaw) > 0 {
-		schemas := ParseNecessarySchema(necessaryRaw)
+		schemas, err := ParseNecessarySchema(necessaryRaw)
+		if err != nil {
+			return err
+		}
 
 		for _, s := range schemas {
 			s := s // capture for closure
@@ -376,7 +375,7 @@ func runInteractiveMiddleware(ctx context.Context, cfg *config.Config, cli sigs.
 				val = fmt.Sprint(s.Default)
 			}
 
-			collectors = append(collectors, valueCollector{path: s.Path, ptr: &val})
+			collectors = append(collectors, valueCollector{schema: s, ptr: &val})
 
 			title := s.Label
 			if title == "" {
@@ -385,7 +384,10 @@ func runInteractiveMiddleware(ctx context.Context, cfg *config.Config, cli sigs.
 
 			switch s.Type {
 			case "enum":
-				opts := parseEnumOptions(s.Options)
+				opts := s.Options
+				if len(opts) == 0 {
+					return fmt.Errorf("enum field %s has no options", s.Path)
+				}
 				huhOpts := toHuhOptions(opts)
 				// Ensure the default is a valid option; if not, leave val blank
 				// so huh starts at the first item.
@@ -410,12 +412,9 @@ func runInteractiveMiddleware(ctx context.Context, cfg *config.Config, cli sigs.
 				// Retrieve app versions from package metadata.
 				//
 				// 从包 metadata 获取应用版本列表。
-				meta, mErr := packages.GetMetadata(ctx, cli, selected.PackageSecretName)
 				var versionOpts []huh.Option[string]
-				if mErr == nil && meta != nil {
-					for _, v := range getAppVersions(meta) {
-						versionOpts = append(versionOpts, huh.NewOption(v, v))
-					}
+				for _, v := range getAppVersions(selected.Metadata) {
+					versionOpts = append(versionOpts, huh.NewOption(v, v))
 				}
 				if len(versionOpts) == 0 {
 					// Fallback to free-text input when no version list is available.
@@ -474,29 +473,19 @@ func runInteractiveMiddleware(ctx context.Context, cfg *config.Config, cli sigs.
 						Value(&val))
 				}
 
-			case "int":
-				fields = append(fields, huh.NewInput().
-					Title(title).
-					Value(&val).
-					Validate(func(input string) error {
-						if s.Required && strings.TrimSpace(input) == "" {
-							return errors.New(lang.T("该字段为必填项", "this field is required"))
-						}
-						if input == "" {
-							return nil
-						}
-						n, convErr := strconv.ParseFloat(input, 64)
-						if convErr != nil {
-							return errors.New(lang.T("请输入整数", "please enter an integer"))
-						}
-						if s.Min != 0 && n < s.Min {
-							return fmt.Errorf("%s %v", lang.T("最小值为", "minimum value is"), s.Min)
-						}
-						if s.Max != 0 && n > s.Max {
-							return fmt.Errorf("%s %v", lang.T("最大值为", "maximum value is"), s.Max)
-						}
-						return nil
-					}))
+			case "boolean", "bool":
+				// Keep an optional boolean unset unless the form supplies a default.
+				options := []string{"false", "true"}
+				if !s.Required && val == "" {
+					options = append([]string{""}, options...)
+				}
+				fields = append(fields, huh.NewSelect[string]().Title(title).Options(toHuhOptions(options)...).Value(&val))
+
+			case "int", "integer", "number":
+				fields = append(fields, huh.NewInput().Title(title).Value(&val).Validate(func(input string) error {
+					_, err := s.inputValue(input)
+					return err
+				}))
 
 			default: // "string" and any other unrecognized types
 				fields = append(fields, huh.NewInput().
@@ -540,7 +529,11 @@ func runInteractiveMiddleware(ctx context.Context, cfg *config.Config, cli sigs.
 	// 将所有捕获的值汇总到扁平 path→value map 中。
 	flatValues := make(map[string]interface{}, len(collectors))
 	for _, c := range collectors {
-		flatValues[c.path] = *c.ptr
+		value, err := c.schema.inputValue(*c.ptr)
+		if err != nil {
+			return err
+		}
+		flatValues[c.schema.Path] = value
 	}
 
 	// ----------------------------------------------------------------
@@ -625,12 +618,7 @@ func runInteractiveOperator(ctx context.Context, cfg *config.Config, cli sigs.Cl
 	//
 	// 步骤 1：从所有已安装启用包中发现 MiddlewareOperatorBaseline。
 	// ----------------------------------------------------------------
-	packages.SetDataNamespace(cfg.PkgNamespace)
-
-	secrets, err := zeusk8s.GetSecrets(ctx, cli, cfg.PkgNamespace, sigs.MatchingLabels{
-		zeusv1.LabelProject: saolaconsts.ProjectOpenSaola,
-		zeusv1.LabelEnabled: "true",
-	})
+	secrets, err := packages.ListEnabledSecrets(ctx, cli, cfg.PkgNamespace)
 	if err != nil {
 		return fmt.Errorf("list package secrets: %w", err)
 	}
@@ -638,7 +626,7 @@ func runInteractiveOperator(ctx context.Context, cfg *config.Config, cli sigs.Cl
 	var opEntries []operatorBaselineEntry
 	for i := range secrets.Items {
 		secret := &secrets.Items[i]
-		baselines, bErr := packages.GetMiddlewareOperatorBaselines(ctx, cli, secret.Name)
+		baselines, bErr := packages.OperatorBaselinesFromSecret(secret)
 		if bErr != nil {
 			fmt.Fprintf(os.Stderr, "warning: skip package %s: %v\n", secret.Name, bErr)
 			continue

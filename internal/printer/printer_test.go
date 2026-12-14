@@ -135,8 +135,8 @@ func TestTablePrinter_PrintStructSlice(t *testing.T) {
 // YAMLPrinter.Print 应输出合法的 YAML，可以反序列化回原始结构体。
 func TestYAMLPrinter_Print(t *testing.T) {
 	type Payload struct {
-		Key   string `yaml:"key"`
-		Count int    `yaml:"count"`
+		Key   string `yaml:"key" json:"key"`
+		Count int    `yaml:"count" json:"count"`
 	}
 	p := &YAMLPrinter{}
 	input := Payload{Key: "hello", Count: 7}

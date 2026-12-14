@@ -14,7 +14,7 @@
 - **中英双语** — `--lang zh|en` 切换所有命令帮助和输出信息
 - **包管理** — 打包、安装、升级、卸载中间件包（zstd 压缩 TAR 格式）
 - **镜像交付** — 发现包依赖镜像，导出 OCI/Docker 归档并导入离线仓库
-- **实例升级** — 通过 annotation 触发 controller 执行滚动升级，支持 `--wait` 等待完成
+- **实例升级** — 用 `UPGRADE` 查看发布进度和结果，用 `--wait` 等待指定包版本和基线。
 - **多格式输出** — `table`/`yaml`/`json`/`wide`/`name`，便于脚本集成
 
 ## 支持的中间件
@@ -32,6 +32,8 @@ Saola 通过 OpenSaola Operator 包管理以下中间件：
 | RabbitMQ | AMQP 消息代理 | [harmonycloud/rabbitmq](https://github.com/harmonycloud/rabbitmq) |
 
 ## 安装
+
+> 本页介绍当前开发分支。先用 `saola version` 核对实际构建。正式版 v1.1.0 没有 `UPGRADE` 列，目标包被拒时 `--wait` 仍可能返回成功。需要试用以下行为时，从包含这些改动的源码构建。
 
 ### 从源码构建
 
@@ -59,8 +61,8 @@ go install github.com/harmonycloud/saola-cli/cmd/saola@latest
 # 1. 安装中间件包
 saola install ./redis-pkg --pkg-namespace middleware-operator --wait 5m
 
-# 2. 交互式创建 Middleware 和 MiddlewareOperator
-saola create
+# 2. 在 my-ns 中交互式创建实例。需要 Operator 时，先创建 MO，待其就绪后再创建 MID。
+saola create -n my-ns
 
 # 3. 查看实例状态
 saola get middleware -n my-ns
@@ -68,13 +70,20 @@ saola get operator -n my-ns
 
 # 4. 查看实例详情
 saola describe middleware my-redis -n my-ns
-
-# 5. 升级实例版本
-saola upgrade middleware my-redis --to-version 2.0.0 -n my-ns --wait 5m
-
-# 6. 删除实例
-saola delete middleware my-redis -n my-ns
 ```
+
+### 怎么判断升级成功
+
+对已经提交的升级，先看 `UPGRADE`。`VERSION` 是当前选中的包版本，`STATE` 是当前协调状态。
+
+```bash
+saola get middleware my-redis -n my-ns
+saola get operator my-redis-op -n my-ns
+```
+
+`InProgress` 表示处理中，`Retrying` 表示发布失败后仍在重试，`Succeeded` 表示目标资源已发布，`Failed` 表示最近一次升级失败，`-` 表示没有记录。**旧版本可用时也可能显示 `Available / Failed`。** 用 `-o yaml` 查看 `status.conditions` 中 `Updating` 的 `message`，核对目标版本与原因。发布成功后仍要检查工作负载和业务数据。
+
+[实例升级步骤、等待与故障处理](docs/saola-cli-usage.md#如何判断实例升级结果)
 
 ### 使用例子：导出镜像到离线仓库
 
@@ -156,7 +165,7 @@ ARM64 机器将平台改为 `linux/arm64`。同时交付 AMD64 和 ARM64 时使�
 
 | 子命令 | 别名 | 说明 |
 |--------|------|------|
-| `get middleware [name]` | `mw` | 列出或查看 Middleware |
+| `get middleware [name]` | `mw`, `mid` | 列出或查看 Middleware |
 | `get operator [name]` | `op` | 列出或查看 MiddlewareOperator |
 | `get action [name]` | `act` | 列出或查看 MiddlewareAction |
 | `get baseline [name]` | `bl` | 查看已安装包中的 Baseline |
@@ -165,14 +174,26 @@ ARM64 机器将平台改为 `linux/arm64`。同时交付 AMD64 和 ARM64 时使�
 
 ### upgrade 子命令
 
-```bash
-# 包升级（替换已安装的 Package Secret）
-saola upgrade <pkg-dir>
+先发布目标包。`--to-version` 使用目标包 `metadata.yaml` 的 `version`，不填应用版本。以下示例假设目标包版本为 `2.0.0`，并已确认现有实例支持原地升级。
 
-# 实例升级（通过 annotation 触发 controller）
-saola upgrade middleware <name> --to-version <version> [--baseline <bl>] [--wait 5m]
-saola upgrade operator <name>   --to-version <version> [--baseline <bl>] [--wait 5m]
+```bash
+saola upgrade ./redis-pkg-v2 --wait 5m
+saola get package
 ```
+
+有 Operator 时，先升级 `spec.baseline` 与 MID 的 `spec.operatorBaseline.name` 匹配的 MO。直接 GVK 模式跳过此步。
+
+```bash
+saola upgrade operator my-redis-op -n my-ns --to-version 2.0.0 --wait 5m
+```
+
+确认主 Deployment 就绪、旧 MID 仍能读回原数据后，再升级原 MID。
+
+```bash
+saola upgrade middleware my-redis -n my-ns --to-version 2.0.0 --wait 5m
+```
+
+同名同内容的包可用 `upgrade <目录>` 重试。内容变化时递增包版本并使用新 Secret 名。未带 `--wait` 的实例升级只确认提交或复用请求。
 
 ### run 命令
 
@@ -214,7 +235,7 @@ saola run <baseline> --middleware <mw-name> --params key1=val1,key2=val2 -n my-n
 
 ### 优先级
 
-CLI Flag > 环境变量 > 默认值
+`-n` 优先于文件中的 `metadata.namespace` 和 `SAOLA_NAMESPACE`。MID、Action 和列表查询还可回退到当前 context 的命名空间，再回退到 `default`。按名称操作 MO 时显式传 `-n` 或设置 `SAOLA_NAMESPACE`。`--pkg-namespace` 单独指定包 Secret 所在的命名空间。
 
 ## 项目结构
 
@@ -259,7 +280,7 @@ saola-cli/
 make build          # 编译到 bin/saola
 
 # 测试
-make test           # 运行单元测试
+make test           # Go 测试和无需集群的 E2E 脚本回归
 make lint           # go vet 静态检查
 
 # 其他
@@ -271,9 +292,9 @@ make clean          # 清理构建产物
 
 ```bash
 saola version
-# Version: v0.1.0
-# Git Commit: 6bd4f94
-# Build Date: 2026-03-31T07:46:11Z
+# Version: <git-describe>
+# Git Commit: <commit-sha>
+# Build Date: <UTC-timestamp>
 ```
 
 ### 自动发布

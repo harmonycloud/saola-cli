@@ -14,7 +14,7 @@ The command-line tool for [OpenSaola](https://github.com/harmonycloud/opensaola)
 - **Bilingual** — `--lang zh|en` switches all help text and output messages
 - **Package management** — build, install, upgrade, and uninstall middleware packages (zstd-compressed TAR)
 - **Image delivery** — discover package images, export OCI/Docker archives, and import into offline registries
-- **Instance upgrades** — annotation-driven rolling upgrades with `--wait` for completion
+- **Instance upgrades** — Read publication status in `UPGRADE` and use `--wait` to track a specific package version and baseline.
 - **Multiple output formats** — `table`/`yaml`/`json`/`wide`/`name` for easy scripting
 
 ## Supported Middleware
@@ -32,6 +32,8 @@ Saola manages the following middleware through OpenSaola operator packages:
 | RabbitMQ | Message broker with AMQP support | [harmonycloud/rabbitmq](https://github.com/harmonycloud/rabbitmq) |
 
 ## Installation
+
+> This page describes the development branch. Check your build with `saola version`. Release v1.1.0 lacks the `UPGRADE` column and can report success when the target package is rejected. To use the behavior below, build a checkout that includes these changes.
 
 ### Build from source
 
@@ -59,8 +61,8 @@ go install github.com/harmonycloud/saola-cli/cmd/saola@latest
 # 1. Install a middleware package
 saola install ./redis-pkg --pkg-namespace middleware-operator --wait 5m
 
-# 2. Interactively create Middleware and MiddlewareOperator
-saola create
+# 2. Create an instance in my-ns. If it needs an operator, create the MO first and wait for readiness.
+saola create -n my-ns
 
 # 3. Check instance status
 saola get middleware -n my-ns
@@ -68,13 +70,20 @@ saola get operator -n my-ns
 
 # 4. View instance details
 saola describe middleware my-redis -n my-ns
-
-# 5. Upgrade instance version
-saola upgrade middleware my-redis --to-version 2.0.0 -n my-ns --wait 5m
-
-# 6. Delete instance
-saola delete middleware my-redis -n my-ns
 ```
+
+### Check an upgrade
+
+After submitting an upgrade, read `UPGRADE` first. `VERSION` is the selected package version and `STATE` is the current reconciliation state.
+
+```bash
+saola get middleware my-redis -n my-ns
+saola get operator my-redis-op -n my-ns
+```
+
+`InProgress` means work is pending, `Retrying` means publication failed and is being retried, `Succeeded` confirms publication, `Failed` reports the latest failure, and `-` means there is no record. **An available old instance can show `Available / Failed`.** Use `-o yaml` to read the `Updating` message in `status.conditions` for the version and cause. Verify the workload and application data after publication.
+
+[Instance upgrade steps, waits and troubleshooting](docs/saola-cli-usage_en.md#check-an-instance-upgrade)
 
 ### Example: export images to an offline registry
 
@@ -156,7 +165,7 @@ Using `get` as an example — other verbs (`describe`/`delete`/`upgrade`) follow
 
 | Subcommand | Alias | Description |
 |------------|-------|-------------|
-| `get middleware [name]` | `mw` | List or view Middleware instances |
+| `get middleware [name]` | `mw`, `mid` | List or view Middleware instances |
 | `get operator [name]` | `op` | List or view MiddlewareOperator instances |
 | `get action [name]` | `act` | List or view MiddlewareAction instances |
 | `get baseline [name]` | `bl` | View baselines from installed packages |
@@ -165,14 +174,26 @@ Using `get` as an example — other verbs (`describe`/`delete`/`upgrade`) follow
 
 ### upgrade Subcommands
 
-```bash
-# Package upgrade (replace installed Package Secret)
-saola upgrade <pkg-dir>
+Publish the target package first. Use the `version` in the package's `metadata.yaml` for `--to-version`. The application version is a separate setting. This example assumes package version `2.0.0` and a supported in-place upgrade.
 
-# Instance upgrade (trigger controller via annotation)
-saola upgrade middleware <name> --to-version <version> [--baseline <bl>] [--wait 5m]
-saola upgrade operator <name>   --to-version <version> [--baseline <bl>] [--wait 5m]
+```bash
+saola upgrade ./redis-pkg-v2 --wait 5m
+saola get package
 ```
+
+For an Operator-backed instance, first upgrade the MO whose `spec.baseline` matches the MID’s `spec.operatorBaseline.name`. Skip this step for a direct-GVK instance.
+
+```bash
+saola upgrade operator my-redis-op -n my-ns --to-version 2.0.0 --wait 5m
+```
+
+Verify the primary Deployment rollout and read the original data through the old MID before upgrading it.
+
+```bash
+saola upgrade middleware my-redis -n my-ns --to-version 2.0.0 --wait 5m
+```
+
+Retry an identical package with `upgrade <directory>` and the original name. For changed contents, bump the package version and use a new Secret name. Without `--wait`, an instance upgrade only confirms submission or reuse.
 
 ### run Command
 
@@ -214,7 +235,7 @@ Resource commands also support:
 
 ### Priority
 
-CLI Flag > Environment Variable > Default Value
+`-n` takes precedence over a manifest’s `metadata.namespace` and `SAOLA_NAMESPACE`. MID, Action and list queries can fall back to the selected context namespace, then `default`. For named MO operations, pass `-n` or set `SAOLA_NAMESPACE`. `--pkg-namespace` independently selects the package Secret namespace.
 
 ## Project Structure
 
@@ -259,7 +280,7 @@ saola-cli/
 make build          # compile to bin/saola
 
 # Test
-make test           # run unit tests
+make test           # Go tests and cluster-free E2E script checks
 make lint           # go vet static analysis
 
 # Other
@@ -271,9 +292,9 @@ Version information is injected via ldflags:
 
 ```bash
 saola version
-# Version: v0.1.0
-# Git Commit: 6bd4f94
-# Build Date: 2026-03-31T07:46:11Z
+# Version: <git-describe>
+# Git Commit: <commit-sha>
+# Build Date: <UTC-timestamp>
 ```
 
 ### Automated releases
@@ -307,11 +328,11 @@ Saola manages the following Kubernetes custom resources via the [OpenSaola](http
 
 ## Documentation
 
-- [Usage Guide](docs/saola-cli-usage.md) | [Usage Guide (English)](docs/saola-cli-usage_en.md)
+- [Usage Guide](docs/saola-cli-usage_en.md) | [使用文档](docs/saola-cli-usage.md)
 - [Package Image Export and Import](docs/saola-cli-usage_en.md#37-package-image-export-and-import)
 - [Testing Guide](docs/testing-guide.md) | [Testing Guide (Chinese)](docs/testing-guide_zh.md)
-- [OpenSaola Technical Documentation](https://github.com/harmonycloud/opensaola/blob/master/docs/opensaola-technical.md)
-- [Package Authoring Guide](https://github.com/harmonycloud/opensaola/blob/master/docs/opensaola-packaging.md)
+- [OpenSaola Technical Documentation](https://github.com/harmonycloud/opensaola/blob/master/docs/opensaola-technical_en.md)
+- [Package Authoring Guide](https://github.com/harmonycloud/opensaola/blob/master/docs/opensaola-packaging_en.md)
 - [Troubleshooting Guide](https://github.com/harmonycloud/opensaola/blob/master/docs/troubleshooting.md)
 
 ## Contributing

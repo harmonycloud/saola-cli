@@ -17,6 +17,7 @@ limitations under the License.
 package operator
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -29,6 +30,7 @@ import (
 	"github.com/harmonycloud/saola-cli/internal/lang"
 	"github.com/harmonycloud/saola-cli/internal/packages"
 	"github.com/spf13/cobra"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	sigs "sigs.k8s.io/controller-runtime/pkg/client"
 	// sigsyaml recognizes json struct tags, which is required for
@@ -45,6 +47,7 @@ type CreateOptions struct {
 	Config    *config.Config
 	Namespace string
 	File      string
+	Manifest  []byte
 	// Client is injected in tests; nil means use client.New(cfg).
 	//
 	// Client 在测试中注入；nil 时使用 client.New(cfg) 创建。
@@ -65,10 +68,10 @@ func NewCmdCreate(cfg *config.Config) *cobra.Command {
 			`Read a MiddlewareOperator manifest from a YAML file and create it in the cluster.`,
 		),
 		Example: `  # 从清单文件创建 / Create from a manifest file
-  saola operator create -f operator.yaml
+  saola create -f operator.yaml
 
   # 覆盖命名空间 / Override namespace
-  saola operator create -f operator.yaml --namespace my-ns`,
+  saola create -f operator.yaml --namespace my-ns`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return o.Run(cmd.Context())
 		},
@@ -88,9 +91,13 @@ func (o *CreateOptions) Run(ctx context.Context) error {
 	// Read and unmarshal the manifest file.
 	//
 	// 读取并反序列化 YAML 文件。
-	raw, err := os.ReadFile(o.File)
-	if err != nil {
-		return fmt.Errorf("read file %q: %w", o.File, err)
+	raw := o.Manifest
+	var err error
+	if raw == nil {
+		raw, err = zeusk8s.ReadCreateManifest(o.File)
+		if err != nil {
+			return err
+		}
 	}
 
 	mo := &zeusv1.MiddlewareOperator{}
@@ -98,14 +105,8 @@ func (o *CreateOptions) Run(ctx context.Context) error {
 		return fmt.Errorf("unmarshal MiddlewareOperator: %w", err)
 	}
 
-	// --namespace overrides whatever is in the manifest.
-	//
-	// --namespace 覆盖 manifest 中的 namespace。
-	if o.Namespace != "" {
-		mo.Namespace = o.Namespace
-	} else if o.Config.Namespace != "" && mo.Namespace == "" {
-		mo.Namespace = o.Config.Namespace
-	}
+	original := mo.DeepCopy()
+	mo.Namespace = cmp.Or(o.Namespace, mo.Namespace, o.Config.Namespace)
 
 	// MiddlewareOperator requires an explicit namespace to prevent accidental operations
 	// across namespaces, as operators manage cluster-wide middleware types.
@@ -130,13 +131,15 @@ func (o *CreateOptions) Run(ctx context.Context) error {
 	// Check for duplicates before creating.
 	//
 	// 创建前检查是否已存在同名资源。
-	existing := &zeusv1.MiddlewareOperator{}
-	getErr := cli.Get(ctx, sigs.ObjectKey{Name: mo.Name, Namespace: mo.Namespace}, existing)
-	if getErr == nil {
-		return fmt.Errorf("MiddlewareOperator %s/%s already exists", mo.Namespace, mo.Name)
-	}
-	if !apierrors.IsNotFound(getErr) {
-		return fmt.Errorf("check existing MiddlewareOperator: %w", getErr)
+	if mo.Name != "" {
+		existing := &zeusv1.MiddlewareOperator{}
+		getErr := cli.Get(ctx, sigs.ObjectKey{Name: mo.Name, Namespace: mo.Namespace}, existing)
+		if getErr == nil {
+			return fmt.Errorf("MiddlewareOperator %s/%s already exists", mo.Namespace, mo.Name)
+		}
+		if !apierrors.IsNotFound(getErr) {
+			return fmt.Errorf("check existing MiddlewareOperator: %w", getErr)
+		}
 	}
 
 	// Auto-enrich labels required by opensaola before creating.
@@ -146,11 +149,15 @@ func (o *CreateOptions) Run(ctx context.Context) error {
 		return err
 	}
 
-	if err = cli.Create(ctx, mo); err != nil {
+	manifest, err := zeusk8s.EnrichedManifest(raw, "MiddlewareOperator", original, mo)
+	if err != nil {
+		return fmt.Errorf("prepare MiddlewareOperator manifest: %w", err)
+	}
+	if err = cli.Create(ctx, manifest); err != nil {
 		return fmt.Errorf("create MiddlewareOperator: %w", err)
 	}
 
-	fmt.Fprintf(os.Stdout, "middlewareoperator/%s created\n", mo.Name)
+	fmt.Fprintf(os.Stdout, "middlewareoperator/%s created\n", manifest.GetName())
 	return nil
 }
 
@@ -163,13 +170,6 @@ func (o *CreateOptions) Run(ctx context.Context) error {
 // enrichOperator 自动补全 opensaola reconcile 所需的四个 label；
 // 若 spec.baseline 为空或 LabelPackageName 已存在则跳过。
 func (o *CreateOptions) enrichOperator(ctx context.Context, cli sigs.Client, mo *zeusv1.MiddlewareOperator) error {
-	// Defensively set the package namespace first, regardless of early-return
-	// paths, so that any future packages.Get* call resolves from the correct ns.
-	//
-	// 防御性地先设置包命名空间，无论后续是否提前返回，确保 packages 系列函数
-	// 始终从正确的命名空间读取 Secret。
-	packages.SetDataNamespace(o.Config.PkgNamespace)
-
 	// spec.baseline is empty — skip enrichment silently; the user may have
 	// manually set all required labels.
 	//
@@ -188,10 +188,7 @@ func (o *CreateOptions) enrichOperator(ctx context.Context, cli sigs.Client, mo 
 	// List all enabled package Secrets in the package namespace.
 	//
 	// 列出包命名空间中所有已启用的包 Secret。
-	secrets, err := zeusk8s.GetSecrets(ctx, cli, o.Config.PkgNamespace, sigs.MatchingLabels{
-		zeusv1.LabelProject: saolaconsts.ProjectOpenSaola,
-		zeusv1.LabelEnabled: "true",
-	})
+	secrets, err := packages.ListEnabledSecrets(ctx, cli, o.Config.PkgNamespace)
 	if err != nil {
 		return fmt.Errorf("list package secrets: %w", err)
 	}
@@ -200,13 +197,10 @@ func (o *CreateOptions) enrichOperator(ctx context.Context, cli sigs.Client, mo 
 	// name matches mo.Spec.Baseline.
 	//
 	// 遍历每个包，在其 MiddlewareOperatorBaseline 列表中查找名称匹配 mo.Spec.Baseline 的条目。
-	var (
-		matchedSecretName string
-		matchedFound      bool
-	)
+	var pkgSecret *corev1.Secret
 	for i := range secrets.Items {
 		secret := &secrets.Items[i]
-		baselines, bErr := packages.GetMiddlewareOperatorBaselines(ctx, cli, secret.Name)
+		baselines, bErr := packages.OperatorBaselinesFromSecret(secret)
 		if bErr != nil {
 			// A parse error in one package should not block the whole operation;
 			// log a warning and continue.
@@ -217,17 +211,16 @@ func (o *CreateOptions) enrichOperator(ctx context.Context, cli sigs.Client, mo 
 		}
 		for _, bl := range baselines {
 			if bl.Name == mo.Spec.Baseline {
-				matchedSecretName = secret.Name
-				matchedFound = true
+				pkgSecret = secret
 				break
 			}
 		}
-		if matchedFound {
+		if pkgSecret != nil {
 			break
 		}
 	}
 
-	if !matchedFound {
+	if pkgSecret == nil {
 		// No installed package contains the requested baseline — fail fast so the
 		// user gets a clear error rather than a zombied MiddlewareOperator missing
 		// the four labels that opensaola requires to reconcile successfully.
@@ -241,14 +234,6 @@ func (o *CreateOptions) enrichOperator(ctx context.Context, cli sigs.Client, mo 
 		)
 	}
 
-	// Retrieve the matched package Secret to read its component and version labels.
-	//
-	// 获取匹配的包 Secret，读取 component 和 version label。
-	pkgSecret, err := zeusk8s.GetSecret(ctx, cli, matchedSecretName, o.Config.PkgNamespace)
-	if err != nil {
-		return fmt.Errorf("get package secret %s: %w", matchedSecretName, err)
-	}
-
 	// Initialize Labels map if the manifest did not include any labels.
 	//
 	// 如果 manifest 未携带任何 label，初始化 Labels map。
@@ -259,7 +244,7 @@ func (o *CreateOptions) enrichOperator(ctx context.Context, cli sigs.Client, mo 
 	// Set the four labels required by the opensaola reconciler.
 	//
 	// 设置 opensaola reconciler 所需的四个 label。
-	mo.Labels[zeusv1.LabelPackageName] = matchedSecretName
+	mo.Labels[zeusv1.LabelPackageName] = pkgSecret.Name
 	mo.Labels[zeusv1.LabelPackageVersion] = pkgSecret.Labels[zeusv1.LabelPackageVersion]
 	mo.Labels[zeusv1.LabelComponent] = pkgSecret.Labels[zeusv1.LabelComponent]
 	mo.Labels[saolaconsts.LabelDefinition] = mo.Spec.Baseline

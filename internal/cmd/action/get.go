@@ -27,6 +27,7 @@ import (
 	"github.com/harmonycloud/saola-cli/internal/client"
 	"github.com/harmonycloud/saola-cli/internal/cmdutil"
 	"github.com/harmonycloud/saola-cli/internal/config"
+	zeusk8s "github.com/harmonycloud/saola-cli/internal/k8s"
 	"github.com/harmonycloud/saola-cli/internal/lang"
 	"github.com/harmonycloud/saola-cli/internal/printer"
 	"github.com/spf13/cobra"
@@ -90,9 +91,16 @@ Use -A / --all-namespaces to list across all namespaces.`,
 // Run executes the action get logic.
 // Run 执行 action get 的核心逻辑。
 func (o *GetOptions) Run(ctx context.Context) error {
-	ns := o.Namespace
-	if ns == "" && !o.AllNamespaces {
-		ns = o.Config.Namespace
+	var ns string
+	if o.Name != "" && o.AllNamespaces {
+		return fmt.Errorf("cannot get an action by name across all namespaces")
+	}
+	if !o.AllNamespaces {
+		var err error
+		ns, err = o.Config.ResolveNamespace(o.Namespace, "")
+		if err != nil {
+			return err
+		}
 	}
 
 	cli := o.Client
@@ -109,6 +117,17 @@ func (o *GetOptions) Run(ctx context.Context) error {
 		return err
 	}
 
+	if printer.IsStructured(o.Output) {
+		manifest, err := zeusk8s.ReadManifest(ctx, cli, "MiddlewareAction", ns, o.Name)
+		if err != nil {
+			return err
+		}
+		return p.Print(os.Stdout, manifest)
+	}
+	if np, ok := p.(*printer.NamePrinter); ok {
+		np.ResourceType = "action"
+	}
+
 	// Single resource get.
 	//
 	// 获取单个资源。
@@ -117,7 +136,7 @@ func (o *GetOptions) Run(ctx context.Context) error {
 		if err = cli.Get(ctx, sigs.ObjectKey{Name: o.Name, Namespace: ns}, action); err != nil {
 			return fmt.Errorf("get MiddlewareAction: %w", err)
 		}
-		if o.Output == "table" || o.Output == "" {
+		if o.Output != "name" {
 			return printActionTable([]*zeusv1.MiddlewareAction{action}, o.AllNamespaces)
 		}
 		return p.Print(os.Stdout, action)
@@ -135,12 +154,12 @@ func (o *GetOptions) Run(ctx context.Context) error {
 		return fmt.Errorf("list MiddlewareActions: %w", err)
 	}
 
-	if len(list.Items) == 0 {
+	if len(list.Items) == 0 && o.Output != "name" {
 		fmt.Fprintln(os.Stdout, "No MiddlewareActions found.")
 		return nil
 	}
 
-	if o.Output == "table" || o.Output == "" {
+	if o.Output != "name" {
 		items := make([]*zeusv1.MiddlewareAction, 0, len(list.Items))
 		for i := range list.Items {
 			items = append(items, &list.Items[i])

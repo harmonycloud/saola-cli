@@ -75,9 +75,9 @@ func NewCmdDescribe(cfg *config.Config) *cobra.Command {
 // Run executes the action describe logic.
 // Run 执行 action describe 的核心逻辑。
 func (o *DescribeOptions) Run(ctx context.Context) error {
-	ns := o.Namespace
-	if ns == "" {
-		ns = o.Config.Namespace
+	ns, err := o.Config.ResolveNamespace(o.Namespace, "")
+	if err != nil {
+		return err
 	}
 
 	cli := o.Client

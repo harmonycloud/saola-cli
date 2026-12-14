@@ -75,15 +75,22 @@ func (o *ValidateOptions) Run() error {
 		}
 		return p.Print(os.Stdout, result)
 	default:
-		fmt.Fprintf(os.Stdout, "Package validation passed: %d YAML files, %d documents, %d rendered templates\n",
+		fmt.Fprintf(os.Stdout, "Package validation passed: %d YAML files, %d documents, %d configuration templates\n",
 			result.Files, result.Documents, result.Templates)
+		for _, item := range result.Deferred {
+			fmt.Fprintf(os.Stdout, "Runtime check deferred (%s): %s\n", item.Path, item.Message)
+		}
 	}
 	return nil
 }
 
 func validatePackageDir(dir string) error {
-	if _, err := packagevalidator.ValidateDir(dir); err != nil {
+	result, err := packagevalidator.ValidateDir(dir)
+	if err != nil {
 		return fmt.Errorf("validate package: %w", err)
+	}
+	for _, item := range result.Deferred {
+		fmt.Fprintf(os.Stderr, "Runtime check deferred (%s): %s\n", item.Path, item.Message)
 	}
 	return nil
 }

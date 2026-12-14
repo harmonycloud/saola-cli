@@ -24,6 +24,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -104,6 +105,9 @@ func ImportPackage(ctx context.Context, opts ImportOptions) (*ImportResult, erro
 		DryRun:     opts.DryRun,
 	}
 	if opts.DryRun {
+		if err := validateArchiveTargets(opts.Archive, targets); err != nil {
+			return nil, err
+		}
 		return result, nil
 	}
 
@@ -131,14 +135,72 @@ func ImportPackage(ctx context.Context, opts ImportOptions) (*ImportResult, erro
 		return nil, fmt.Errorf("extract archive: %w", err)
 	}
 	ociDir := filepath.Join(tmpDir, "images")
-	if _, err = os.Stat(filepath.Join(ociDir, "index.json")); err != nil {
-		return nil, fmt.Errorf("archive does not contain an OCI layout under images/ (is this a saola images export archive?): %w", err)
+	index, err := os.Open(filepath.Join(ociDir, "index.json"))
+	if err != nil {
+		return nil, fmt.Errorf("archive does not contain an OCI layout under images/: %w", err)
+	}
+	defer func() { _ = index.Close() }()
+	if err := validateIndexTargets(index, targets); err != nil {
+		return nil, err
 	}
 
 	if err = importWithSkopeo(ctx, runner, ociDir, targets, opts, progressOut); err != nil {
 		return nil, err
 	}
 	return result, nil
+}
+
+// Read just the index for dry-run. Real imports check the index they extracted.
+func validateArchiveTargets(path string, targets []ImportTarget) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = file.Close() }()
+	tr := tar.NewReader(file)
+	for {
+		header, err := tr.Next()
+		if err == io.EOF {
+			return fmt.Errorf("archive does not contain images/index.json")
+		}
+		if err != nil {
+			return fmt.Errorf("read archive: %w", err)
+		}
+		if filepath.Clean(header.Name) == "images/index.json" {
+			return validateIndexTargets(tr, targets)
+		}
+	}
+}
+
+func validateIndexTargets(r io.Reader, targets []ImportTarget) error {
+	var index ociIndexDocument
+	if err := json.NewDecoder(r).Decode(&index); err != nil {
+		return fmt.Errorf("parse archive index: %w", err)
+	}
+	tags := make(map[string]bool)
+	for _, manifest := range index.Manifests {
+		tag := manifest.Annotations[ociRefNameAnnotation]
+		if tag == "" || tags[tag] {
+			return fmt.Errorf("archive index has an empty or duplicate tag %q", tag)
+		}
+		tags[tag] = true
+	}
+	var missing []string
+	for _, target := range targets {
+		if !tags[target.OCITag] {
+			missing = append(missing, target.Name)
+		}
+		delete(tags, target.OCITag)
+	}
+	if len(missing) > 0 || len(tags) > 0 {
+		var extra []string
+		for tag := range tags {
+			extra = append(extra, tag)
+		}
+		slices.Sort(extra)
+		return fmt.Errorf("lock file does not match archive index: missing in archive %v, unlisted archive tags %v", missing, extra)
+	}
+	return nil
 }
 
 func importWithSkopeo(ctx context.Context, runner Runner, ociDir string, targets []ImportTarget, opts ImportOptions, progressOut io.Writer) error {

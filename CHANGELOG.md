@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `get middleware` and `get operator` show the selected package `VERSION` and an independent `UPGRADE` column in table and wide output. The summary distinguishes in-flight work, retries, success, failure and missing history.
+- Command tests exercise upgrade waits, process exit codes, status tables and server-generated Action names. `make test` and CI also check E2E cleanup without a cluster.
+
+### Changed
+- `upgrade middleware` and `upgrade operator` reuse an outstanding request for the same version and baseline. A different queued request is rejected. Replacing an unfinished publication with another target emits a warning.
+- Package publication stages a versioned Secret before activation. `upgrade <directory>` can resume an interrupted publication or reactivate an identical package. Changed contents require a new version and Secret name. Review [publication permissions](docs/saola-cli-usage_en.md#saola-pkg-install) before upgrading the CLI.
+- JSON and YAML queries for instances and Actions preserve fields returned by the API. `get all` emits one Kubernetes `List` in these formats. Use `.items[]` to process it.
+- E2E uses the deployed controller by default. Set `OPENSAOLA_DIR` to opt into a rebuild and redeployment. See the [testing guide](docs/testing-guide.md).
+
+### Fixed
+- `upgrade --wait` checks the original UID, requested package version and baseline, pending work and observed state. It reports a rejected target even if the old instance remains `Available`, and keeps waiting through retryable publication errors.
+- Honor merged kubeconfig files and the selected context namespace where supported. Preserve explicit `operatorBaseline.gvkName` during creation and read all baseline documents in a package.
+- Recognize legacy `zeus-operator` packages, reject unrelated Secrets and avoid repeated Secret reads during baseline discovery. Reject duplicate definitions during validation.
+- Improve image discovery in rendered configurations and controller arguments, try alternate repositories for a requested platform, and detect lock entries missing from the archive before pushing.
+- Limit E2E cleanup to resources created by the run. Check identity, wait for ClickHouse finalization before removing its operator, and report failed cleanup or unexpected success in negative tests.
+
 ## [1.1.0] - 2026-10-24
 
 ### Added

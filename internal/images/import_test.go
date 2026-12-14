@@ -149,7 +149,11 @@ func TestImportPackage_DryRunListsTargets(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	archive := filepath.Join(dir, "images.tar")
-	writeFile(t, archive, "placeholder")
+	layout := t.TempDir()
+	writeFile(t, filepath.Join(layout, "images", "index.json"), `{"manifests":[{"annotations":{"org.opencontainers.image.ref.name":"milvus-v2.5.8"}},{"annotations":{"org.opencontainers.image.ref.name":"attu-v2.5.3"}}]}`)
+	if err := tarDirectory(archive, layout); err != nil {
+		t.Fatal(err)
+	}
 	writeFile(t, archive+".lock.json", `{"images":[{"name":"milvus:v2.5.8"},{"name":"attu:v2.5.3"}]}`)
 
 	result, err := ImportPackage(context.Background(), ImportOptions{
@@ -211,5 +215,23 @@ func TestImportPackage_MissingSkopeoFailsClearly(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "skopeo") {
 		t.Fatalf("expected skopeo-required error, got %v", err)
+	}
+}
+
+func TestImportRejectsStaleLockBeforeFirstPush(t *testing.T) {
+	t.Parallel()
+	layout := t.TempDir()
+	writeFile(t, filepath.Join(layout, "images", "index.json"), `{"manifests":[{"annotations":{"org.opencontainers.image.ref.name":"app-v1"}},{"annotations":{"org.opencontainers.image.ref.name":"worker-v1"}}]}`)
+	archive := filepath.Join(t.TempDir(), "images.tar")
+	if err := tarDirectory(archive, layout); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, archive+".lock.json", `{"images":[{"name":"app:v1"},{"name":"missing:v2"}]}`)
+	for _, dryRun := range []bool{true, false} {
+		runner := &fakeRunner{tools: map[string]bool{toolSkopeo: true}}
+		_, err := ImportPackage(context.Background(), ImportOptions{Archive: archive, Repository: "repo.test", DryRun: dryRun, Runner: runner})
+		if err == nil || !strings.Contains(err.Error(), "worker-v1") || !strings.Contains(err.Error(), "missing:v2") || len(runner.runs) != 0 {
+			t.Fatalf("dry-run=%v runs=%v err=%v", dryRun, runner.runs, err)
+		}
 	}
 }

@@ -164,7 +164,7 @@ func GetSecretMetadata(ctx context.Context, cli client.Client, name, namespace s
 // GetSecrets lists Secrets in the given namespace matching labels.
 //
 // 列出指定命名空间下符合 label 筛选条件的 Secret 列表。
-func GetSecrets(ctx context.Context, cli client.Client, namespace string, labelSelector client.MatchingLabels) (*corev1.SecretList, error) {
+func GetSecrets(ctx context.Context, cli client.Client, namespace string, labelSelector client.ListOption) (*corev1.SecretList, error) {
 	if cli == nil {
 		return nil, fmt.Errorf("k8s client is nil")
 	}
@@ -178,7 +178,7 @@ func GetSecrets(ctx context.Context, cli client.Client, namespace string, labelS
 // GetSecretMetadatas lists only Secret metadata in the given namespace matching labels.
 //
 // 列出指定命名空间下符合 label 筛选条件的 Secret 元数据列表。
-func GetSecretMetadatas(ctx context.Context, cli client.Client, namespace string, labelSelector client.MatchingLabels) (*metav1.PartialObjectMetadataList, error) {
+func GetSecretMetadatas(ctx context.Context, cli client.Client, namespace string, labelSelector client.ListOption) (*metav1.PartialObjectMetadataList, error) {
 	if cli == nil {
 		return nil, fmt.Errorf("k8s client is nil")
 	}

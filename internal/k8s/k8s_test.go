@@ -19,12 +19,15 @@ package k8s
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"testing"
 
 	zeusv1 "github.com/harmonycloud/opensaola/api/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -326,5 +329,45 @@ func fakeInterceptorGetError() interceptor.Funcs {
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			return fmt.Errorf("simulated internal server error")
 		},
+	}
+}
+
+func TestEnrichedManifestPreservesFieldsFromNewerCRD(t *testing.T) {
+	raw := []byte(`apiVersion: middleware.cn/v1
+kind: Middleware
+metadata:
+  name: sample
+  labels:
+    team: data
+spec:
+  baseline: redis
+  operatorBaseline:
+    extension: keep
+  reconcileOverrides:
+    specPatch:
+      counter: 9007199254740993
+`)
+	before := &zeusv1.Middleware{}
+	if err := yaml.Unmarshal(raw, before); err != nil {
+		t.Fatal(err)
+	}
+	after := before.DeepCopy()
+	after.Namespace = "test"
+	after.Labels[zeusv1.LabelPackageName] = "redis-v2"
+	after.Spec.OperatorBaseline = zeusv1.OperatorBaseline{Name: "operator-standard", GvkName: "v1"}
+	result, err := EnrichedManifest(raw, "Middleware", before, after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.GetNamespace() != after.Namespace || !reflect.DeepEqual(result.GetLabels(), after.Labels) {
+		t.Fatalf("incorrect metadata: %v", result.Object["metadata"])
+	}
+	ref, _, err := unstructured.NestedStringMap(result.Object, "spec", "operatorBaseline")
+	if err != nil || !reflect.DeepEqual(ref, map[string]string{"name": "operator-standard", "gvkName": "v1", "extension": "keep"}) {
+		t.Fatalf("invalid operatorBaseline: %v (%v)", ref, err)
+	}
+	count, _, err := unstructured.NestedInt64(result.Object, "spec", "reconcileOverrides", "specPatch", "counter")
+	if err != nil || count != 9007199254740993 {
+		t.Fatalf("lost field or integer precision: %d (%v)", count, err)
 	}
 }

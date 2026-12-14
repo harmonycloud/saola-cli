@@ -164,8 +164,16 @@ func resolveImages(ctx context.Context, runner Runner, groups []ImageGroup, opts
 		if err != nil {
 			return nil, nil, err
 		}
+	} else if opts.Platform != "" && opts.Platform != "all" {
+		requested, err := parsePlatformSpec(opts.Platform)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !canInspectPlatforms {
+			return nil, nil, fmt.Errorf("runner cannot inspect the platform of image candidates")
+		}
+		requiredPlatforms = []platformSpec{requested}
 	}
-
 	var resolved []ResolvedImage
 	var missing []MissingImage
 	for _, group := range groups {
@@ -178,8 +186,8 @@ func resolveImages(ctx context.Context, runner Runner, groups []ImageGroup, opts
 				continue
 			}
 			inspected[candidate.Image] = true
-			if multiPlatform && canInspectPlatforms {
-				available, inspectErr := inspectRemotePlatforms(ctx, platformRunner, candidate.Image, opts)
+			if len(requiredPlatforms) > 0 && canInspectPlatforms {
+				available, inspectErr := inspectCandidatePlatforms(ctx, runner, platformRunner, candidate.Image, opts)
 				if inspectErr != nil {
 					probeErrors = append(probeErrors, ProbeError{
 						Image:      candidate.Image,
@@ -288,6 +296,40 @@ func classifyProbeError(err error) string {
 	default:
 		return "InspectFailed"
 	}
+}
+
+// When skopeo is absent, keep single-platform Docker and nerdctl exports usable.
+func inspectCandidatePlatforms(ctx context.Context, runner Runner, output outputRunner, image string, opts ExportOptions) ([]ociPlatform, error) {
+	if _, err := runner.LookPath(toolSkopeo); err == nil {
+		return inspectRemotePlatforms(ctx, output, image, opts)
+	}
+	tool := toolDocker
+	if _, err := runner.LookPath(toolDocker); err != nil {
+		tool = toolNerdctl
+	}
+	data, err := runOutputWithTimeout(ctx, output, opts.Timeout, tool, "manifest", "inspect", "--verbose", image)
+	if err != nil {
+		return nil, err
+	}
+	// A single manifest is reported as one object; an index is reported as an array.
+	type manifest struct{ Descriptor ociDescriptor }
+	var entries []manifest
+	if strings.HasPrefix(strings.TrimSpace(string(data)), "{") {
+		var entry manifest
+		if err := json.Unmarshal(data, &entry); err != nil {
+			return nil, err
+		}
+		entries = append(entries, entry)
+	} else if err := json.Unmarshal(data, &entries); err != nil {
+		return nil, err
+	}
+	var platforms []ociPlatform
+	for _, entry := range entries {
+		if validOCIPlatform(entry.Descriptor.Platform) {
+			platforms = append(platforms, *entry.Descriptor.Platform)
+		}
+	}
+	return platforms, nil
 }
 
 func inspectImage(ctx context.Context, runner Runner, image string, opts ExportOptions) (bool, error) {

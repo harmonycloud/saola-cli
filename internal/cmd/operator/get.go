@@ -28,6 +28,7 @@ import (
 	"github.com/harmonycloud/saola-cli/internal/client"
 	"github.com/harmonycloud/saola-cli/internal/cmdutil"
 	"github.com/harmonycloud/saola-cli/internal/config"
+	zeusk8s "github.com/harmonycloud/saola-cli/internal/k8s"
 	"github.com/harmonycloud/saola-cli/internal/lang"
 	"github.com/harmonycloud/saola-cli/internal/printer"
 	"github.com/spf13/cobra"
@@ -101,36 +102,42 @@ func (o *GetOptions) Run(ctx context.Context) error {
 		}
 	}
 
-	if o.Name != "" {
-		return o.getSingle(ctx, cli, p)
+	if o.Name != "" && o.AllNamespaces {
+		return fmt.Errorf("cannot get MiddlewareOperator by name across all namespaces")
 	}
-	return o.list(ctx, cli, p)
+	if o.Name != "" && o.Namespace == "" && o.Config.Namespace == "" {
+		return fmt.Errorf("namespace is required: specify --namespace or set SAOLA_NAMESPACE")
+	}
+	var ns string
+	if !o.AllNamespaces {
+		ns, err = o.Config.ResolveNamespace(o.Namespace, "")
+		if err != nil {
+			return err
+		}
+	}
+	if printer.IsStructured(o.Output) {
+		manifest, err := zeusk8s.ReadManifest(ctx, cli, "MiddlewareOperator", ns, o.Name)
+		if err != nil {
+			return err
+		}
+		return p.Print(os.Stdout, manifest)
+	}
+	if o.Name != "" {
+		return o.getSingle(ctx, cli, p, ns)
+	}
+	return o.list(ctx, cli, p, ns)
 }
 
 // getSingle fetches one MiddlewareOperator by name.
 //
 // getSingle 按名称获取单个 MiddlewareOperator。
-func (o *GetOptions) getSingle(ctx context.Context, cli sigs.Client, p printer.Printer) error {
-	ns := o.Namespace
-	if ns == "" {
-		ns = o.Config.Namespace
-	}
-	// MiddlewareOperator requires an explicit namespace to prevent accidental operations
-	// across namespaces, as operators manage cluster-wide middleware types.
-	//
-	// MiddlewareOperator 要求显式指定 namespace，以防止跨 namespace 的误操作，因为 operator 管理的是集群级别的中间件类型。
-	if ns == "" {
-		return fmt.Errorf("namespace is required: specify --namespace or set SAOLA_NAMESPACE")
-	}
-
+func (o *GetOptions) getSingle(ctx context.Context, cli sigs.Client, p printer.Printer, ns string) error {
 	mo := &zeusv1.MiddlewareOperator{}
 	if err := cli.Get(ctx, sigs.ObjectKey{Name: o.Name, Namespace: ns}, mo); err != nil {
 		return fmt.Errorf("get MiddlewareOperator %s/%s: %w", ns, o.Name, err)
 	}
 
 	switch o.Output {
-	case "yaml", "json":
-		return p.Print(os.Stdout, mo)
 	case "name":
 		// Output "operator/name" format.
 		//
@@ -145,7 +152,7 @@ func (o *GetOptions) getSingle(ctx context.Context, cli sigs.Client, p printer.P
 		//
 		// wide 模式：添加 LABELS 列。
 		rows := [][]string{
-			{"NAME", "NAMESPACE", "BASELINE", "STATE", "READY", "RUNTIME", "AGE", "LABELS"},
+			{"NAME", "NAMESPACE", "BASELINE", "STATE", "READY", "RUNTIME", "VERSION", "UPGRADE", "AGE", "LABELS"},
 			toWideRow(mo),
 		}
 		return p.Print(os.Stdout, rows)
@@ -154,7 +161,7 @@ func (o *GetOptions) getSingle(ctx context.Context, cli sigs.Client, p printer.P
 		//
 		// 标准 table 输出。
 		rows := [][]string{
-			{"NAME", "NAMESPACE", "BASELINE", "STATE", "READY", "RUNTIME", "AGE"},
+			{"NAME", "NAMESPACE", "BASELINE", "STATE", "READY", "RUNTIME", "VERSION", "UPGRADE", "AGE"},
 			toRow(mo),
 		}
 		return p.Print(os.Stdout, rows)
@@ -164,15 +171,7 @@ func (o *GetOptions) getSingle(ctx context.Context, cli sigs.Client, p printer.P
 // list fetches all MiddlewareOperators in a namespace (or all namespaces).
 //
 // list 获取指定命名空间（或所有命名空间）下的所有 MiddlewareOperator。
-func (o *GetOptions) list(ctx context.Context, cli sigs.Client, p printer.Printer) error {
-	ns := ""
-	if !o.AllNamespaces {
-		ns = o.Namespace
-		if ns == "" {
-			ns = o.Config.Namespace
-		}
-	}
-
+func (o *GetOptions) list(ctx context.Context, cli sigs.Client, p printer.Printer, ns string) error {
 	moList := &zeusv1.MiddlewareOperatorList{}
 	listOpts := []sigs.ListOption{}
 	if ns != "" {
@@ -183,8 +182,6 @@ func (o *GetOptions) list(ctx context.Context, cli sigs.Client, p printer.Printe
 	}
 
 	switch o.Output {
-	case "yaml", "json":
-		return p.Print(os.Stdout, moList)
 	case "name":
 		// Output "operator/name" per line.
 		//
@@ -193,13 +190,13 @@ func (o *GetOptions) list(ctx context.Context, cli sigs.Client, p printer.Printe
 		if ok {
 			np.ResourceType = "operator"
 		}
-		return p.Print(os.Stdout, moList)
+		return p.Print(os.Stdout, moList.Items)
 	case "wide":
 		// Wide: include LABELS column.
 		//
 		// wide 模式：添加 LABELS 列。
 		rows := [][]string{
-			{"NAME", "NAMESPACE", "BASELINE", "STATE", "READY", "RUNTIME", "AGE", "LABELS"},
+			{"NAME", "NAMESPACE", "BASELINE", "STATE", "READY", "RUNTIME", "VERSION", "UPGRADE", "AGE", "LABELS"},
 		}
 		for i := range moList.Items {
 			rows = append(rows, toWideRow(&moList.Items[i]))
@@ -210,7 +207,7 @@ func (o *GetOptions) list(ctx context.Context, cli sigs.Client, p printer.Printe
 		//
 		// 标准 table 输出。
 		rows := [][]string{
-			{"NAME", "NAMESPACE", "BASELINE", "STATE", "READY", "RUNTIME", "AGE"},
+			{"NAME", "NAMESPACE", "BASELINE", "STATE", "READY", "RUNTIME", "VERSION", "UPGRADE", "AGE"},
 		}
 		for i := range moList.Items {
 			rows = append(rows, toRow(&moList.Items[i]))
@@ -238,6 +235,8 @@ func toRow(mo *zeusv1.MiddlewareOperator) []string {
 		string(mo.Status.State),
 		ready,
 		mo.Status.Runtime,
+		mo.Labels[zeusv1.LabelPackageVersion],
+		cmdutil.UpgradeSummary(mo, mo.Status.Conditions),
 		age,
 	}
 }

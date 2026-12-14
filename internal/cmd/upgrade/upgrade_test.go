@@ -17,9 +17,20 @@ limitations under the License.
 package upgrade
 
 import (
+	"context"
+	"encoding/json"
+	"reflect"
 	"testing"
 
+	zeusv1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/saola-cli/internal/cmd/middleware"
+	"github.com/harmonycloud/saola-cli/internal/cmd/operator"
 	"github.com/harmonycloud/saola-cli/internal/config"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 // TestNewCmdUpgrade_HasSubcommands verifies that the "upgrade" command registers
@@ -75,5 +86,51 @@ func TestNewCmdUpgrade_PackageFlags(t *testing.T) {
 		if cmd.Flags().Lookup(name) == nil {
 			t.Errorf("expected --%s flag to be registered", name)
 		}
+	}
+}
+
+// A full PUT from the CLI's older typed client discards fields added by newer CRDs.
+// Both instance upgrades must send only the trigger annotations with a version precondition.
+func TestInstanceUpgradePatchesOnlyAnnotations(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := zeusv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	meta := metav1.ObjectMeta{Name: "redis", Namespace: "test", ResourceVersion: "10"}
+	cfg := &config.Config{Namespace: meta.Namespace}
+	for _, tc := range []struct {
+		name string
+		obj  client.Object
+		run  func(client.Client) error
+	}{
+		{"middleware", &zeusv1.Middleware{ObjectMeta: meta}, func(c client.Client) error {
+			return (&middleware.UpgradeOptions{Config: cfg, Name: meta.Name, Baseline: "next", ToVersion: "v2", Client: c}).Run(t.Context())
+		}},
+		{"operator", &zeusv1.MiddlewareOperator{ObjectMeta: meta}, func(c client.Client) error {
+			return (&operator.UpgradeOptions{Config: cfg, Name: meta.Name, Baseline: "next", ToVersion: "v2", Client: c}).Run(t.Context())
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got map[string]any
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tc.obj).WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					data, err := patch.Data(obj)
+					if err != nil {
+						return err
+					}
+					return json.Unmarshal(data, &got)
+				},
+			}).Build()
+			if err := tc.run(c); err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]any{"metadata": map[string]any{
+				"resourceVersion": meta.ResourceVersion,
+				"annotations":     map[string]any{zeusv1.LabelUpdate: "v2", zeusv1.LabelBaseline: "next"},
+			}}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("upgrade patch = %#v, want %#v", got, want)
+			}
+		})
 	}
 }

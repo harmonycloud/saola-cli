@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 
+	zeusv1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/saola-cli/internal/client"
 	"github.com/harmonycloud/saola-cli/internal/config"
 	"github.com/harmonycloud/saola-cli/internal/lang"
@@ -98,11 +99,17 @@ func (o *GetOptions) Run(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("get middleware baseline: %w", err)
 		}
+		if o.Output == "table" {
+			return p.Print(os.Stdout, toMwBaselineRows([]*zeusv1.MiddlewareBaseline{baseline}))
+		}
 		return p.Print(os.Stdout, baseline)
 	case "operator":
 		baseline, err := packages.GetMiddlewareOperatorBaseline(ctx, cli, o.Name, o.Package)
 		if err != nil {
 			return fmt.Errorf("get operator baseline: %w", err)
+		}
+		if o.Output == "table" {
+			return p.Print(os.Stdout, toOpBaselineRows([]*zeusv1.MiddlewareOperatorBaseline{baseline}))
 		}
 		return p.Print(os.Stdout, baseline)
 	default:

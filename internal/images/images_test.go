@@ -972,3 +972,158 @@ func writeFakeOCIStage(layoutDir string, ref string, platform ociPlatform) error
 	}
 	return os.WriteFile(indexPath, indexData, 0o644)
 }
+
+func TestDiscoverPackageImages_ControllerArguments(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "metadata.yaml"), "name: Prometheus\nversion: v1\n")
+	writeFile(t, filepath.Join(dir, "baselines", "operator.yaml"), `kind: MiddlewareOperatorBaseline
+spec:
+  deployment:
+    spec:
+      template:
+        spec:
+          containers:
+            - args:
+                - '--prometheus-config-reloader={{ .Globe.repository }}/{{ .Globe.project }}/reloader:v1'
+                - --sidecar-image
+                - sidecar:v2
+                - --config-reloader-memory-request=100Mi
+                - --endpoint=https://example.org:9090
+`)
+	_, groups, err := DiscoverPackageImages(dir, []string{"repo.example/team"})
+	if err != nil || len(groups) != 2 {
+		t.Fatalf("groups=%v, err=%v", groups, err)
+	}
+	assertCandidateImages(t, groups, "reloader:v1", []string{"repo.example/team/reloader:v1"})
+	assertCandidateImages(t, groups, "sidecar:v2", []string{"repo.example/team/sidecar:v2"})
+}
+
+func TestDiscoverImageFromRenderedConfiguration(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "metadata.yaml"), "name: example\nversion: v1\napp:\n  version: [v2]\n")
+	writeFile(t, filepath.Join(dir, "baselines", "standard.yaml"), `kind: MiddlewareBaseline
+spec:
+  parameters:
+    source: '{{ .Necessary | toJson | b64enc | toJson }}'
+  configurations:
+    - name: worker
+      values:
+        source: '{{ .Parameters.source | toJson }}'
+`)
+	writeFile(t, filepath.Join(dir, "configurations", "worker.yaml"), `kind: MiddlewareConfiguration
+metadata:
+  name: worker
+spec:
+  template: |-
+    {{ if and (.Capabilities.APIVersions.Has "apps/v1") (regexMatch "^[A-Za-z0-9+/]+=*$" .Values.source) }}
+    {{ $input := .Values.source | b64dec | fromJson }}
+    apiVersion: apps/v1
+    kind: Deployment
+    spec:
+      template:
+        spec:
+          containers:
+            - name: worker
+              image: "{{ $input.repository }}/worker:{{ $input.version }}"
+    {{ end }}
+`)
+	_, groups, err := DiscoverPackageImages(dir, []string{"repo.test/team"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertCandidateImages(t, groups, "worker:v2", []string{"repo.test/team/worker:v2"})
+}
+
+func TestResolveSinglePlatformFallsBackAcrossRegistries(t *testing.T) {
+	for _, tool := range []string{toolSkopeo, toolDocker, toolNerdctl} {
+		t.Run(tool, func(t *testing.T) {
+			runner := &fakeOutputRunner{fakeRunner: &fakeRunner{tools: map[string]bool{tool: true}}, outputHook: func(name string, args []string) ([]byte, error) {
+				if name != tool {
+					t.Fatalf("unexpected inspector %s", name)
+				}
+				arch := "arm64"
+				if strings.HasSuffix(args[len(args)-1], "b/app:1") {
+					arch = "amd64"
+				}
+				if tool == toolSkopeo {
+					if containsArg(args, "--raw") {
+						return []byte(`{"schemaVersion":2}`), nil
+					}
+					if !containsArg(args, "--config") {
+						t.Fatalf("unexpected args %v", args)
+					}
+					return fmt.Appendf(nil, `{"os":"linux","architecture":%q}`, arch), nil
+				}
+				return fmt.Appendf(nil, `{"Descriptor":{"platform":{"os":"linux","architecture":%q}}}`, arch), nil
+			}}
+			groups := []ImageGroup{{Name: "app:1", Candidates: []ImageCandidate{{Image: "a/app:1"}, {Image: "b/app:1"}}}}
+			hits, misses, err := resolveImages(context.Background(), runner, groups, ExportOptions{Platform: "linux/amd64", Timeout: time.Second})
+			if err != nil || len(misses) != 0 || len(hits) != 1 || hits[0].Image != "b/app:1" {
+				t.Fatalf("hits=%v misses=%v err=%v", hits, misses, err)
+			}
+		})
+	}
+}
+
+func TestDiscoverUsesConfigurationValuesForImageNameAndTag(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "metadata.yaml"), "name: example\nversion: v1\napp:\n  version: [v2, v3]\n")
+	writeFile(t, filepath.Join(dir, "baselines", "standard.yaml"), `kind: MiddlewareBaseline
+spec:
+  configurations:
+    - name: worker
+      values:
+        version: '"{{ .Necessary.version }}"'
+        image:
+          repository: '"{{ .Necessary.repository }}"'
+          image: worker
+          tag: unused
+`)
+	writeFile(t, filepath.Join(dir, "configurations", "worker.yaml"), `kind: MiddlewareConfiguration
+metadata:
+  name: worker
+spec:
+  template: |-
+    {{- $image := default dict .Values.image -}}
+    {{- $tag := default "standalone" .Values.version -}}
+    apiVersion: v1
+    kind: Pod
+    spec:
+      containers:
+        - name: worker
+          image: {{ printf "%s/%s:%s" (default "example.org/unused" $image.repository) (default "placeholder" $image.image) $tag | quote }}
+`)
+	_, groups, err := DiscoverPackageImages(dir, []string{"repo.test:5000/team"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) != 2 {
+		t.Fatalf("unexpected image groups %v", groups)
+	}
+	for _, tag := range []string{"v2", "v3"} {
+		assertCandidateImages(t, groups, "worker:"+tag, []string{"repo.test:5000/team/worker:" + tag})
+	}
+	for _, group := range groups {
+		for _, c := range group.Candidates {
+			if c.File != "configurations/worker.yaml" || group.Name != "worker:"+c.Version {
+				t.Fatalf("wrong source or version %v", c)
+			}
+		}
+	}
+}
+
+func TestExpandImageSkipsEmptyPathSegments(t *testing.T) {
+	t.Parallel()
+	for _, bad := range []string{"/worker:tag", "repo.test/team//worker:tag", ":tag", "repo.test/team/:tag", "repo.test/team/@sha256:123"} {
+		if got := expandImage(bad, "repo.test/team", nil); len(got) != 0 {
+			t.Errorf("unexpected candidate for %q: %v", bad, got)
+		}
+	}
+	for _, valid := range []string{"worker:tag", "repo.test:5000/team/worker:tag", "worker@sha256:" + strings.Repeat("a", 64)} {
+		if got := expandImage(valid, "repo.test/team", nil); len(got) != 1 {
+			t.Errorf("missing %q", valid)
+		}
+	}
+}

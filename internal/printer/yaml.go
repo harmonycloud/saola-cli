@@ -19,7 +19,7 @@ package printer
 import (
 	"io"
 
-	"gopkg.in/yaml.v3"
+	"sigs.k8s.io/yaml"
 )
 
 // YAMLPrinter renders data as YAML.
@@ -28,11 +28,12 @@ import (
 type YAMLPrinter struct{}
 
 func (p *YAMLPrinter) Print(w io.Writer, data interface{}) error {
-	enc := yaml.NewEncoder(w)
-	enc.SetIndent(2)
-	if err := enc.Encode(data); err != nil {
-		_ = enc.Close()
+	// Marshal using JSON field names and Kubernetes custom marshalers.
+	// 使用 JSON 字段名及 Kubernetes 类型的自定义序列化。
+	content, err := yaml.Marshal(data)
+	if err != nil {
 		return err
 	}
-	return enc.Close()
+	_, err = w.Write(content)
+	return err
 }

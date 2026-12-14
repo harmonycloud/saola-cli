@@ -22,11 +22,15 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	zeusv1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/saola-cli/internal/cmdutil"
 	"github.com/harmonycloud/saola-cli/internal/config"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	sigs "sigs.k8s.io/controller-runtime/pkg/client"
@@ -176,15 +180,18 @@ spec:
 		_ = os.Remove(path)
 	}()
 
-	o := &CreateOptions{
-		Config:    newCfg(""),
-		File:      path,
-		Namespace: "override-ns",
-		Client:    newFakeClient(),
-	}
-
-	if err := o.Run(context.Background()); err != nil {
-		t.Fatalf("expected no error, got: %v", err)
+	for _, tc := range []struct{ flag, want string }{
+		{"override-ns", "override-ns"},
+		{"", "original-ns"},
+	} {
+		cli := newFakeClient()
+		o := &CreateOptions{Config: newCfg("env-ns"), File: path, Namespace: tc.flag, Client: cli}
+		if err := o.Run(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := cli.Get(t.Context(), sigs.ObjectKey{Name: "my-redis", Namespace: tc.want}, &zeusv1.Middleware{}); err != nil {
+			t.Errorf("namespace with flag %q: %v", tc.flag, err)
+		}
 	}
 }
 
@@ -287,8 +294,8 @@ spec:
 	if err != nil {
 		t.Fatalf("expected no error, got: %v", err)
 	}
-	if stderr == "" {
-		t.Fatal("expected a missing-operator warning")
+	if !strings.Contains(stderr, "saola create -f operator.yaml -n ") {
+		t.Fatalf("expected a missing-operator warning with the create command, got %s", stderr)
 	}
 }
 
@@ -700,4 +707,67 @@ func TestMiddlewareUpgrade_AlreadyInProgress(t *testing.T) {
 	if !strings.Contains(err.Error(), "upgrade already in progress") {
 		t.Errorf("unexpected error message: %v", err)
 	}
+}
+
+func TestInstanceCommandsUseContextNamespace(t *testing.T) {
+	kubeconfig := writeTempYAML(t, `apiVersion: v1
+kind: Config
+clusters:
+- name: local
+  cluster: {server: "https://example.invalid"}
+contexts:
+- name: current
+  context: {cluster: local, namespace: team-a}
+current-context: current
+`)
+	t.Cleanup(func() { _ = os.Remove(kubeconfig) })
+	cfg := &config.Config{Kubeconfig: kubeconfig}
+	defaultInstance := &zeusv1.Middleware{ObjectMeta: metav1.ObjectMeta{Name: "redis", Namespace: "default"}}
+	cli := newFakeClient(defaultInstance)
+	manifest := writeTempYAML(t, `apiVersion: middleware.cn/v1
+kind: Middleware
+metadata: {name: redis, labels: {middleware.cn/packagename: redis}}
+spec: {baseline: test}
+`)
+	t.Cleanup(func() { _ = os.Remove(manifest) })
+	if err := (&CreateOptions{Config: cfg, File: manifest, Client: cli}).Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	out, err := captureStdout(func() error {
+		return (&DescribeOptions{Config: cfg, Name: "redis", Client: cli}).Run(t.Context())
+	})
+	if err != nil || !strings.Contains(out, "team-a") {
+		t.Fatalf("describe output %q, error %v", out, err)
+	}
+	if err := (&UpgradeOptions{Config: cfg, Name: "redis", ToVersion: "v2", Client: cli}).Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	instance := &zeusv1.Middleware{}
+	key := sigs.ObjectKey{Name: "redis", Namespace: "team-a"}
+	if err := cli.Get(t.Context(), key, instance); err != nil || instance.Annotations[zeusv1.LabelUpdate] != "v2" {
+		t.Fatalf("context instance upgrade annotations %v, error %v", instance.Annotations, err)
+	}
+	if err := (&DeleteOptions{Config: cfg, Name: "redis", Client: cli}).Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Get(t.Context(), key, instance); !apierrors.IsNotFound(err) {
+		t.Fatalf("context instance still exists: %v", err)
+	}
+	if err := cli.Get(t.Context(), sigs.ObjectKeyFromObject(defaultInstance), instance); err != nil || instance.Annotations[zeusv1.LabelUpdate] != "" {
+		t.Fatalf("unexpected change to default instance: %v, error %v", instance.Annotations, err)
+	}
+}
+
+func TestWaitForUpgradeReportsTerminalFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mw := &zeusv1.Middleware{ObjectMeta: metav1.ObjectMeta{Name: "redis", Namespace: "test"}}
+		mw.Status.State = zeusv1.StateUnavailable
+		mw.Status.Reason = "target package install failed"
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		err := cmdutil.WaitForUpgrade(ctx, newFakeClient(mw), mw, cmdutil.UpgradeTarget{Version: "v2"})
+		if err == nil || !strings.Contains(err.Error(), "upgrade failed: target package install failed") || ctx.Err() != nil {
+			t.Fatalf("expected terminal failure before timeout, got %v", err)
+		}
+	})
 }

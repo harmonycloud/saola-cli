@@ -17,16 +17,19 @@ limitations under the License.
 package config
 
 import (
+	"cmp"
+	"fmt"
 	"os"
 
 	"github.com/spf13/cobra"
+	"k8s.io/client-go/tools/clientcmd"
 )
 
 // Config holds all global CLI configuration derived from persistent flags and environment variables.
 //
 // Config 保存从持久化 flag 和环境变量派生的所有全局 CLI 配置。
 type Config struct {
-	// Kubeconfig is the path to the kubeconfig file.
+	// Kubeconfig is the single file explicitly selected by --kubeconfig.
 	Kubeconfig string
 	// Context is the kubeconfig context to use.
 	Context string
@@ -55,9 +58,6 @@ func New() *Config {
 		LogLevel:     "info",
 	}
 	// Allow env overrides for CI / scripting scenarios.
-	if v := os.Getenv("KUBECONFIG"); v != "" {
-		cfg.Kubeconfig = v
-	}
 	if v := os.Getenv("SAOLA_NAMESPACE"); v != "" {
 		cfg.Namespace = v
 	}
@@ -65,6 +65,27 @@ func New() *Config {
 		cfg.PkgNamespace = v
 	}
 	return cfg
+}
+
+// KubernetesConfig applies --kubeconfig and --context on top of client-go's
+// standard loading rules, including merging the KUBECONFIG path list.
+func (c *Config) KubernetesConfig() clientcmd.ClientConfig {
+	rules := clientcmd.NewDefaultClientConfigLoadingRules()
+	rules.ExplicitPath = c.Kubeconfig
+	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, &clientcmd.ConfigOverrides{CurrentContext: c.Context})
+}
+
+// ResolveNamespace uses the selected context when neither the caller nor the
+// application configuration specifies a namespace.
+func (c *Config) ResolveNamespace(explicit, manifest string) (string, error) {
+	if ns := cmp.Or(explicit, manifest, c.Namespace); ns != "" {
+		return ns, nil
+	}
+	ns, _, err := c.KubernetesConfig().Namespace()
+	if err != nil {
+		return "", fmt.Errorf("resolve kubeconfig namespace: %w", err)
+	}
+	return ns, nil
 }
 
 // BindFlags wires persistent cobra flags into the Config.

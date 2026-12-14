@@ -16,7 +16,22 @@ limitations under the License.
 
 package pkgcmd
 
+import (
+	"fmt"
+
+	v1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/saola-cli/internal/consts"
+	corev1 "k8s.io/api/core/v1"
+)
+
 const (
 	annotationUninstallError = "middleware.cn/uninstallError"
 	finalizerPackageSecret   = "middleware.cn/package-secret-cleanup"
 )
+
+func checkPackageSecret(secret *corev1.Secret) error {
+	if !consts.IsPackageProject(secret.Labels[v1.LabelProject]) || len(secret.Data[consts.Release]) == 0 {
+		return fmt.Errorf("Secret %q belongs to another resource (not an OpenSaola package Secret)", secret.Name)
+	}
+	return nil
+}

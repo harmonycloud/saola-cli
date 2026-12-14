@@ -28,6 +28,7 @@ import (
 	"github.com/harmonycloud/saola-cli/internal/packager"
 	"github.com/harmonycloud/saola-cli/internal/waiter"
 	"github.com/spf13/cobra"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	sigs "sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -107,16 +108,20 @@ func (o *InstallOptions) Run(ctx context.Context) error {
 		}
 	}
 
-	existing := secret.DeepCopy()
+	existing := &corev1.Secret{}
 	getErr := cli.Get(ctx, sigs.ObjectKey{Name: secret.Name, Namespace: secret.Namespace}, existing)
 	if getErr != nil && !apierrors.IsNotFound(getErr) {
 		return fmt.Errorf("check existing Secret: %w", getErr)
 	}
 	if apierrors.IsNotFound(getErr) {
-		if err = cli.Create(ctx, secret); err != nil {
+		if err = createPackageVersion(ctx, cli, secret); err != nil {
 			return fmt.Errorf("create Secret: %w", err)
 		}
 		fmt.Fprintf(os.Stdout, "Secret %s/%s created\n", secret.Namespace, secret.Name)
+	} else if isStagedPackage(existing) {
+		if err = resumePackageVersion(ctx, cli, existing, secret); err != nil {
+			return err
+		}
 	} else {
 		return fmt.Errorf("Secret %s/%s already exists; use 'package upgrade' to update", secret.Namespace, secret.Name)
 	}

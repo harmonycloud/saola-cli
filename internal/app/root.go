@@ -93,6 +93,13 @@ func NewRootCmd() *cobra.Command {
 		versioncmd.NewCmdVersion(cfg),
 	)
 
+	for _, group := range root.Commands() {
+		if group.HasSubCommands() && !group.Runnable() {
+			group.Args = cobra.NoArgs
+			group.RunE = func(cmd *cobra.Command, _ []string) error { return cmd.Help() }
+		}
+	}
+
 	// Patch cobra's auto-generated English-only text to be bilingual.
 	//
 	// 将 cobra 自动生成的纯英文文字替换为中英双语。

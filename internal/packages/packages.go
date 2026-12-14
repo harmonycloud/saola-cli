@@ -24,10 +24,15 @@ limitations under the License.
 package packages
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"path"
+	"sort"
+	"strings"
 	"time"
 
 	zeusv1 "github.com/harmonycloud/opensaola/api/v1"
@@ -111,19 +116,53 @@ type Option struct {
 // 核心操作
 // ---------------------------------------------------------------------------
 
+// Restrict both metadata and payload reads to package Secrets on the API server.
+// 在 API 服务端按新旧项目标签过滤，避免读取其他 Secret。
+func packageSelector(match map[string]string) (client.MatchingLabelsSelector, error) {
+	selector, err := metav1.LabelSelectorAsSelector(&metav1.LabelSelector{
+		MatchLabels: match,
+		MatchExpressions: []metav1.LabelSelectorRequirement{{
+			Key: zeusv1.LabelProject, Operator: metav1.LabelSelectorOpIn,
+			Values: []string{saolaconsts.ProjectOpenSaola, saolaconsts.ProjectLegacy},
+		}},
+	})
+	return client.MatchingLabelsSelector{Selector: selector}, err
+}
+
+// ListEnabledSecrets returns package data and labels from a single snapshot.
+// 创建时一次读取已启用包的内容和标签，同名基线优先沿用当前项目。
+func ListEnabledSecrets(ctx context.Context, cli client.Client, namespace string) (*corev1.SecretList, error) {
+	selector, err := packageSelector(map[string]string{zeusv1.LabelEnabled: "true"})
+	if err != nil {
+		return nil, err
+	}
+	secrets, err := k8shelper.GetSecrets(ctx, cli, namespace, selector)
+	if err != nil {
+		return nil, err
+	}
+	sort.SliceStable(secrets.Items, func(i, j int) bool {
+		return secrets.Items[i].Labels[zeusv1.LabelProject] == saolaconsts.ProjectOpenSaola &&
+			secrets.Items[j].Labels[zeusv1.LabelProject] == saolaconsts.ProjectLegacy
+	})
+	return secrets, nil
+}
+
 // List reads middleware packages matching the given option filters.
 //
 // List 读取符合筛选条件的中间件包列表。
 func List(ctx context.Context, cli client.Client, opt Option) ([]*Package, error) {
-	lbs := make(client.MatchingLabels)
-	lbs[zeusv1.LabelProject] = saolaconsts.ProjectOpenSaola
+	lbs := make(map[string]string)
 	if opt.LabelComponent != "" {
 		lbs[zeusv1.LabelComponent] = opt.LabelComponent
 	}
 	if opt.LabelPackageVersion != "" {
 		lbs[zeusv1.LabelPackageVersion] = opt.LabelPackageVersion
 	}
-	secrets, err := k8shelper.GetSecretMetadatas(ctx, cli, DataNamespace, lbs)
+	selector, err := packageSelector(lbs)
+	if err != nil {
+		return nil, err
+	}
+	secrets, err := k8shelper.GetSecretMetadatas(ctx, cli, DataNamespace, selector)
 	if err != nil {
 		return nil, err
 	}
@@ -142,6 +181,9 @@ func GetSummary(ctx context.Context, cli client.Client, name string) (*Package, 
 	s, err := k8shelper.GetSecretMetadata(ctx, cli, name, DataNamespace)
 	if err != nil {
 		return nil, fmt.Errorf("get secret metadata failed: %w", err)
+	}
+	if !saolaconsts.IsPackageProject(s.Labels[zeusv1.LabelProject]) {
+		return nil, fmt.Errorf("Secret %q is not an OpenSaola package Secret", s.Name)
 	}
 	return packageFromSecretMetadata(s), nil
 }
@@ -166,17 +208,94 @@ func GetMetadata(ctx context.Context, cli client.Client, packageName string) (*M
 		return nil, err
 	}
 
-	var metadata Metadata
-	if err = yaml.Unmarshal(pkg.Files["metadata.yaml"], &metadata); err != nil {
-		return nil, err
-	}
-	return &metadata, nil
+	return pkg.Metadata, nil
 }
 
 // ---------------------------------------------------------------------------
 // Baseline discovery
 // Baseline 发现
 // ---------------------------------------------------------------------------
+
+// readBaselines follows the installation order and checks the type per document.
+// 按安装目录、文件名和文档顺序逐条识别基线，避免注释和模板中的 kind 误匹配。
+func readBaselines[T any](pkg *Package, kind string) ([]*T, error) {
+	dir := "baselines/"
+	if kind == "MiddlewareActionBaseline" {
+		dir = "actions/"
+	}
+	var paths []string
+	for filename := range pkg.Files {
+		ext := strings.ToLower(path.Ext(filename))
+		if strings.HasPrefix(filename, dir) && (ext == ".yaml" || ext == ".yml") {
+			paths = append(paths, filename)
+		}
+	}
+	sort.Strings(paths)
+	results := make([]*T, 0)
+	seen := map[string]string{}
+	for _, filename := range paths {
+		reader := yaml.NewYAMLReader(bufio.NewReader(bytes.NewReader(pkg.Files[filename])))
+		for doc := 1; ; doc++ {
+			data, err := reader.Read()
+			if err == io.EOF {
+				break
+			}
+			where := fmt.Sprintf("%s#%d", filename, doc)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", where, err)
+			}
+			raw, err := yaml.ToJSON(data)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", where, err)
+			}
+			var header struct {
+				metav1.TypeMeta
+				Metadata struct{ Name string }
+			}
+			if err = json.Unmarshal(raw, &header); err != nil {
+				return nil, fmt.Errorf("%s: %w", where, err)
+			}
+			if header.APIVersion != zeusv1.GroupVersion.String() || header.Kind != kind {
+				continue
+			}
+			name := header.Metadata.Name
+			if name == "" {
+				return nil, fmt.Errorf("%s: %s requires metadata.name", where, kind)
+			}
+			if first, ok := seen[name]; ok {
+				return nil, fmt.Errorf("%s: duplicate %s %q already declared in %s", where, kind, name, first)
+			}
+			seen[name] = where
+			item := new(T)
+			if err = json.Unmarshal(raw, item); err != nil {
+				return nil, fmt.Errorf("%s: %w", where, err)
+			}
+			results = append(results, item)
+		}
+	}
+	return results, nil
+}
+
+// MiddlewareBaselinesFromSecret also supplies the app versions for interactive creation.
+// 交互创建直接复用同一包中的应用版本信息。
+func MiddlewareBaselinesFromSecret(secret *corev1.Secret) ([]*zeusv1.MiddlewareBaseline, *Metadata, error) {
+	pkg, err := parseSecret(secret)
+	if err != nil {
+		return nil, nil, err
+	}
+	items, err := readBaselines[zeusv1.MiddlewareBaseline](pkg, "MiddlewareBaseline")
+	return items, pkg.Metadata, err
+}
+
+// OperatorBaselinesFromSecret reads operator baselines without a second GET.
+// 复用列表数据读取 Operator 基线。
+func OperatorBaselinesFromSecret(secret *corev1.Secret) ([]*zeusv1.MiddlewareOperatorBaseline, error) {
+	pkg, err := parseSecret(secret)
+	if err != nil {
+		return nil, err
+	}
+	return readBaselines[zeusv1.MiddlewareOperatorBaseline](pkg, "MiddlewareOperatorBaseline")
+}
 
 // GetMiddlewareBaselines returns all MiddlewareBaseline definitions from a package.
 //
@@ -187,40 +306,23 @@ func GetMiddlewareBaselines(ctx context.Context, cli client.Client, packageName 
 		return nil, err
 	}
 
-	var baselines []*zeusv1.MiddlewareBaseline
-	for _, v := range pkg.Files {
-		if bytes.Contains(v, []byte("kind: MiddlewareBaseline")) {
-			b := new(zeusv1.MiddlewareBaseline)
-			if uErr := yaml.Unmarshal(v, b); uErr != nil {
-				return nil, uErr
-			}
-			baselines = append(baselines, b)
-		}
-	}
-	return baselines, nil
+	return readBaselines[zeusv1.MiddlewareBaseline](pkg, "MiddlewareBaseline")
 }
 
 // GetMiddlewareBaseline returns a single MiddlewareBaseline by name from a package.
 //
 // GetMiddlewareBaseline 从包中返回指定名称的单个 MiddlewareBaseline。
 func GetMiddlewareBaseline(ctx context.Context, cli client.Client, name, packageName string) (*zeusv1.MiddlewareBaseline, error) {
-	pkg, err := Get(ctx, cli, packageName)
+	items, err := GetMiddlewareBaselines(ctx, cli, packageName)
 	if err != nil {
 		return nil, err
 	}
-
-	for _, v := range pkg.Files {
-		if bytes.Contains(v, []byte("kind: MiddlewareBaseline")) {
-			b := new(zeusv1.MiddlewareBaseline)
-			if uErr := yaml.Unmarshal(v, b); uErr != nil {
-				return nil, uErr
-			}
-			if b.Name == name {
-				return b, nil
-			}
+	for _, b := range items {
+		if b.Name == name {
+			return b, nil
 		}
 	}
-	return nil, apiErrors.NewNotFound(schema.GroupResource{Group: "middleware.cn", Resource: "MiddlewareBaseline"}, name)
+	return nil, apiErrors.NewNotFound(schema.GroupResource{Group: zeusv1.GroupVersion.Group, Resource: "MiddlewareBaseline"}, name)
 }
 
 // GetMiddlewareOperatorBaselines returns all MiddlewareOperatorBaseline definitions from a package.
@@ -232,41 +334,23 @@ func GetMiddlewareOperatorBaselines(ctx context.Context, cli client.Client, pack
 		return nil, err
 	}
 
-	var baselines []*zeusv1.MiddlewareOperatorBaseline
-	for _, v := range pkg.Files {
-		if bytes.Contains(v, []byte("kind: MiddlewareOperatorBaseline")) {
-			b := new(zeusv1.MiddlewareOperatorBaseline)
-			if uErr := yaml.Unmarshal(v, b); uErr != nil {
-				return nil, uErr
-			}
-			baselines = append(baselines, b)
-		}
-	}
-	return baselines, nil
+	return readBaselines[zeusv1.MiddlewareOperatorBaseline](pkg, "MiddlewareOperatorBaseline")
 }
 
 // GetMiddlewareOperatorBaseline returns a single MiddlewareOperatorBaseline by name from a package.
 //
 // GetMiddlewareOperatorBaseline 从包中返回指定名称的单个 MiddlewareOperatorBaseline。
 func GetMiddlewareOperatorBaseline(ctx context.Context, cli client.Client, name, packageName string) (*zeusv1.MiddlewareOperatorBaseline, error) {
-	pkg, err := Get(ctx, cli, packageName)
+	items, err := GetMiddlewareOperatorBaselines(ctx, cli, packageName)
 	if err != nil {
 		return nil, err
 	}
-
-	for _, v := range pkg.Files {
-		if !bytes.Contains(v, []byte("kind: MiddlewareOperatorBaseline")) {
-			continue
-		}
-		b := new(zeusv1.MiddlewareOperatorBaseline)
-		if uErr := yaml.Unmarshal(v, b); uErr != nil {
-			continue
-		}
+	for _, b := range items {
 		if b.Name == name {
 			return b, nil
 		}
 	}
-	return nil, fmt.Errorf("MiddlewareOperatorBaseline %q not found in package %q", name, packageName)
+	return nil, apiErrors.NewNotFound(schema.GroupResource{Group: zeusv1.GroupVersion.Group, Resource: "MiddlewareOperatorBaseline"}, name)
 }
 
 // GetMiddlewareActionBaselines returns all MiddlewareActionBaseline definitions from a package.
@@ -278,17 +362,7 @@ func GetMiddlewareActionBaselines(ctx context.Context, cli client.Client, packag
 		return nil, err
 	}
 
-	var baselines []*zeusv1.MiddlewareActionBaseline
-	for _, v := range pkg.Files {
-		if bytes.Contains(v, []byte("kind: MiddlewareActionBaseline")) {
-			b := new(zeusv1.MiddlewareActionBaseline)
-			if uErr := yaml.Unmarshal(v, b); uErr != nil {
-				return nil, uErr
-			}
-			baselines = append(baselines, b)
-		}
-	}
-	return baselines, nil
+	return readBaselines[zeusv1.MiddlewareActionBaseline](pkg, "MiddlewareActionBaseline")
 }
 
 // ---------------------------------------------------------------------------
@@ -333,8 +407,9 @@ func DeCompress(data []byte) ([]byte, error) {
 // 内部辅助函数
 // ---------------------------------------------------------------------------
 
-func parseSecret(s *corev1.Secret) (*Package, error) {
-	decompressData, err := DeCompress(s.Data[Release])
+// ReadArchiveFiles extracts the regular files as seen by the package operator.
+func ReadArchiveFiles(release []byte) (map[string][]byte, error) {
+	decompressData, err := DeCompress(release)
 	if err != nil {
 		return nil, fmt.Errorf("decompress data failed: %w", err)
 	}
@@ -343,12 +418,23 @@ func parseSecret(s *corev1.Secret) (*Package, error) {
 		return nil, fmt.Errorf("read tar info failed: %w", err)
 	}
 
+	return info.Files, nil
+}
+
+func parseSecret(s *corev1.Secret) (*Package, error) {
+	if !saolaconsts.IsPackageProject(s.Labels[zeusv1.LabelProject]) || len(s.Data[Release]) == 0 {
+		return nil, fmt.Errorf("Secret %q is not an OpenSaola package Secret", s.Name)
+	}
+	files, err := ReadArchiveFiles(s.Data[Release])
+	if err != nil {
+		return nil, err
+	}
 	var metadata Metadata
-	if err = yaml.Unmarshal(info.Files["metadata.yaml"], &metadata); err != nil {
+	if err = yaml.Unmarshal(files["metadata.yaml"], &metadata); err != nil {
 		return nil, fmt.Errorf("unmarshal metadata failed: %w", err)
 	}
 
-	return packageFromSecret(s, info.Files, &metadata), nil
+	return packageFromSecret(s, files, &metadata), nil
 }
 
 func packageFromSecretMetadata(s metav1.Object) *Package {

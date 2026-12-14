@@ -20,15 +20,20 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	zeusv1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/saola-cli/internal/config"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 // newScheme builds a Scheme that includes the types used in tests.
@@ -93,6 +98,9 @@ func TestActionRun_Success(t *testing.T) {
 		t.Fatalf("expected 1 MiddlewareAction, got %d", len(list.Items))
 	}
 	item := list.Items[0]
+	if item.GenerateName != "redis-backup-" || !strings.HasPrefix(item.Name, item.GenerateName) {
+		t.Errorf("action name %q, generateName %q", item.Name, item.GenerateName)
+	}
 	if item.Spec.MiddlewareName != "my-redis" {
 		t.Errorf("MiddlewareName = %q, want %q", item.Spec.MiddlewareName, "my-redis")
 	}
@@ -101,6 +109,61 @@ func TestActionRun_Success(t *testing.T) {
 	}
 	if item.Labels[zeusv1.LabelPackageName] != "redis-1.0.0" {
 		t.Errorf("package label = %q, want redis-1.0.0", item.Labels[zeusv1.LabelPackageName])
+	}
+}
+
+// Wait for the server-generated Action name, including after an intermediate update.
+// 始终按服务器生成的名称查询本次 Action，覆盖成功、失败及超时。
+func TestActionRunWait(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  zeusv1.State
+	}{
+		{"success", zeusv1.StateAvailable}, {"failure", zeusv1.StateUnavailable}, {"timeout", zeusv1.StateUpdating},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				mw := &zeusv1.Middleware{ObjectMeta: metav1.ObjectMeta{Name: "db", Namespace: "default"}}
+				var polls int
+				cli := fake.NewClientBuilder().WithScheme(newScheme()).WithObjects(mw).WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						// The fake server will return NotFound for a baseline or a guessed name.
+						// 按基线名或推测的名称查询时，模拟服务端会返回 NotFound。
+						if err := c.Get(ctx, key, obj, opts...); err != nil {
+							return err
+						}
+						if a, ok := obj.(*zeusv1.MiddlewareAction); ok {
+							polls++
+							a.Status.State = zeusv1.StateUpdating
+							if polls > 1 {
+								a.Status.State = tc.end
+								a.Status.Reason = "BackupDenied"
+							}
+						}
+						return nil
+					},
+				}).Build()
+				o := RunOptions{Config: newConfig(), Namespace: mw.Namespace, Middleware: mw.Name, Baseline: "backup", Client: cli, Wait: 5 * time.Second}
+				err := o.Run(t.Context())
+				if polls < 2 {
+					t.Fatalf("expected to poll the created action past Updating, got %d polls, error %v", polls, err)
+				}
+				switch tc.end {
+				case zeusv1.StateAvailable:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case zeusv1.StateUnavailable:
+					if err == nil || !strings.Contains(err.Error(), "BackupDenied") {
+						t.Fatalf("expected failure reason, got %v", err)
+					}
+				case zeusv1.StateUpdating:
+					if !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("expected timeout, got %v", err)
+					}
+				}
+			})
+		})
 	}
 }
 
@@ -187,6 +250,27 @@ func TestActionRun_ParseParams_Invalid(t *testing.T) {
 	_, err := parseParams([]string{"noequal"})
 	if err == nil {
 		t.Fatal("expected error for invalid param, got nil")
+	}
+}
+
+func TestParseParamsStructuredValues(t *testing.T) {
+	for _, arg := range []string{
+		` resource = {"redis":{"replicas":5,"limits":{"cpu":"1"}}} , tags = ["a,b","b=c"] , version = 01 `,
+		`{"resource":{"redis":{"replicas":5,"limits":{"cpu":"1"}}},"tags":["a,b","b=c"],"version":"01"}`,
+	} {
+		got, err := parseParams([]string{arg, "note=a=b"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		const want = `{"note":"a=b","resource":{"redis":{"replicas":5,"limits":{"cpu":"1"}}},"tags":["a,b","b=c"],"version":"01"}`
+		if string(got.Raw) != want {
+			t.Errorf("parseParams(%q) = %s, want %s", arg, got.Raw, want)
+		}
+	}
+	for _, arg := range []string{`resource={"replicas":}`, `tags=[1]x`, `{"resource":{}},x=2`} {
+		if _, err := parseParams([]string{arg}); err == nil {
+			t.Errorf("parseParams(%q) accepted invalid JSON", arg)
+		}
 	}
 }
 

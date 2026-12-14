@@ -46,9 +46,9 @@ func NewCmdBuild(cfg *config.Config) *cobra.Command {
 		Short: lang.T("从本地目录构建包归档文件", "Build a package archive from a local directory"),
 		Long: lang.T(
 			`将本地目录打包为 zstd 压缩的 TAR 文件，不执行安装。
-适用于 CI 流水线或离线分发场景。`,
+打包时跳过 .pkg 文件和本次指定的输出文件。`,
 			`Pack the local directory into a zstd-compressed TAR file without installing it.
-Useful for CI pipelines or offline distribution.`,
+The archive excludes .pkg files and the selected output file.`,
 		),
 		Example: `  saola package build .
   saola package build ./my-redis --output ./dist/redis-v1.pkg`,
@@ -69,7 +69,7 @@ func (o *BuildOptions) Run() error {
 		return err
 	}
 	fmt.Fprintf(os.Stdout, "Packing directory %s ...\n", o.PkgDir)
-	data, meta, err := packager.PackDir(o.PkgDir)
+	data, meta, err := packager.PackDirForOutput(o.PkgDir, o.Output)
 	if err != nil {
 		return fmt.Errorf("pack: %w", err)
 	}

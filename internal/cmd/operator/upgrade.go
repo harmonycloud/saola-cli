@@ -19,19 +19,16 @@ package operator
 import (
 	"context"
 	"fmt"
-	"os"
 	"time"
 
-	zeusv1 "github.com/harmonycloud/opensaola/api/v1"
 	"github.com/harmonycloud/saola-cli/internal/client"
+	"github.com/harmonycloud/saola-cli/internal/cmdutil"
 	"github.com/harmonycloud/saola-cli/internal/config"
 	zeusk8s "github.com/harmonycloud/saola-cli/internal/k8s"
 	"github.com/harmonycloud/saola-cli/internal/lang"
 	"github.com/spf13/cobra"
 	sigs "sigs.k8s.io/controller-runtime/pkg/client"
 )
-
-const upgradePollInterval = 2 * time.Second
 
 // UpgradeOptions holds parameters for "operator upgrade".
 //
@@ -60,10 +57,8 @@ func NewCmdUpgrade(cfg *config.Config) *cobra.Command {
 		Aliases: []string{"op"},
 		Short:   lang.T("升级 MiddlewareOperator 实例到指定版本", "Upgrade a MiddlewareOperator instance to a specified version"),
 		Long: lang.T(
-			`通过设置 middleware.cn/update 和 middleware.cn/baseline 注解触发 Controller 执行升级。`+
-				`Controller 处理时会保留 Globe 和 PreActions，清空其余 Spec，切换到新 Baseline。`,
-			`Trigger an upgrade by setting the middleware.cn/update and middleware.cn/baseline annotations.`+
-				` The controller retains Globe and PreActions, clears the rest of Spec, and switches to the new Baseline.`,
+			"通过注解提交升级。同一目标正在升级时复用已有请求。使用 --wait 等待目标版本及基线可用，并查看升级失败原因。",
+			"Submit an upgrade via annotations. Reuse an active request for the same target. Use --wait to wait for the requested version and baseline to become available and report upgrade errors.",
 		),
 		Example: `  # 升级到指定版本 / Upgrade to a specific version
   saola upgrade operator redis-op --to-version 1.2.0 -n my-ns
@@ -128,99 +123,5 @@ func (o *UpgradeOptions) Run(ctx context.Context) error {
 		return fmt.Errorf("get MiddlewareOperator %s/%s: %w", ns, o.Name, err)
 	}
 
-	// Determine the target baseline: use flag value or fall back to current Spec.Baseline.
-	//
-	// 确定目标 Baseline：优先用 flag 值，否则沿用当前 Spec.Baseline。
-	baseline := o.Baseline
-	if baseline == "" {
-		baseline = mo.Spec.Baseline
-	}
-	if baseline == "" {
-		return fmt.Errorf("baseline is required: specify --baseline or ensure spec.baseline is set")
-	}
-
-	// Guard against concurrent upgrades: reject if middleware.cn/update annotation already exists.
-	//
-	// 防止并发升级：若 middleware.cn/update 注解已存在，则拒绝本次操作。
-	if mo.Annotations != nil {
-		if _, ok := mo.Annotations[zeusv1.LabelUpdate]; ok {
-			return fmt.Errorf(
-				"middlewareoperator/%s is already upgrading (annotation %s is set); wait for it to complete first",
-				o.Name, zeusv1.LabelUpdate,
-			)
-		}
-	}
-
-	// Set upgrade annotations to trigger the controller.
-	//
-	// 设置升级注解，触发 Controller 处理。
-	if mo.Annotations == nil {
-		mo.Annotations = make(map[string]string)
-	}
-	mo.Annotations[zeusv1.LabelUpdate] = o.ToVersion
-	mo.Annotations[zeusv1.LabelBaseline] = baseline
-
-	if err = cli.Update(ctx, mo); err != nil {
-		return fmt.Errorf("update MiddlewareOperator %s/%s: %w", ns, o.Name, err)
-	}
-
-	fmt.Fprintf(os.Stdout, "middlewareoperator/%s upgrade triggered\n", o.Name)
-
-	// Optionally wait for the upgrade to complete.
-	//
-	// 可选：等待升级完成。
-	if o.Wait > 0 {
-		fmt.Fprintf(os.Stdout, "Waiting up to %s for middlewareoperator/%s to become Available...\n", o.Wait, o.Name)
-		waitCtx, cancel := context.WithTimeout(ctx, o.Wait)
-		defer cancel()
-
-		if err = waitForUpgrade(waitCtx, cli, o.Name, ns); err != nil {
-			return err
-		}
-		fmt.Fprintf(os.Stdout, "middlewareoperator/%s upgraded successfully\n", o.Name)
-	}
-
-	return nil
-}
-
-// waitForUpgrade polls until the MiddlewareOperator reaches StateAvailable (upgrade complete),
-// or the context deadline is exceeded.
-//
-// waitForUpgrade 轮询直到 MiddlewareOperator 状态变为 Available（升级完成），或 context 超时。
-func waitForUpgrade(ctx context.Context, cli sigs.Client, name, namespace string) error {
-	for {
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("timed out waiting for middlewareoperator/%s to upgrade: %w", name, ctx.Err())
-		case <-time.After(upgradePollInterval):
-		}
-
-		mo := &zeusv1.MiddlewareOperator{}
-		if err := cli.Get(ctx, sigs.ObjectKey{Name: name, Namespace: namespace}, mo); err != nil {
-			return fmt.Errorf("poll middlewareoperator/%s: %w", name, err)
-		}
-
-		// Upgrade is still in progress while the annotation is present or state is Updating.
-		//
-		// 注解仍存在或状态为 Updating 时，升级尚未完成。
-		if mo.Annotations != nil {
-			if _, ok := mo.Annotations[zeusv1.LabelUpdate]; ok {
-				continue
-			}
-		}
-
-		switch mo.Status.State {
-		case zeusv1.StateAvailable:
-			return nil
-		case zeusv1.StateUnavailable:
-			reason := mo.Status.Reason
-			if reason == "" {
-				reason = "unknown error"
-			}
-			return fmt.Errorf("middlewareoperator/%s upgrade failed: %s", name, reason)
-		}
-		// StateUpdating or empty — keep polling.
-		//
-		// 状态为 Updating 或空时继续轮询。
-	}
+	return cmdutil.RunUpgrade(ctx, cli, mo, o.ToVersion, o.Baseline, o.Wait)
 }

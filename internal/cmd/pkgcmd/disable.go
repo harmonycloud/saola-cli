@@ -102,6 +102,10 @@ func (o *DisableOptions) Run(ctx context.Context) error {
 		}
 		return fmt.Errorf("get Secret: %w", err)
 	}
+	if err = checkPackageSecret(secret); err != nil {
+		return err
+	}
+
 	if _, ok := secret.Annotations[zeusv1.LabelInstall]; ok {
 		return fmt.Errorf("package %q has a pending install; wait for it to finish before disabling", o.Name)
 	}
@@ -109,7 +113,7 @@ func (o *DisableOptions) Run(ctx context.Context) error {
 		return fmt.Errorf("package %q has a pending uninstall; wait for it to finish before disabling", o.Name)
 	}
 
-	patch := sigs.MergeFrom(secret.DeepCopy())
+	patch := sigs.MergeFromWithOptions(secret.DeepCopy(), sigs.MergeFromWithOptimisticLock{})
 	if secret.Labels == nil {
 		secret.Labels = make(map[string]string)
 	}
@@ -120,7 +124,7 @@ func (o *DisableOptions) Run(ctx context.Context) error {
 
 	mp := &zeusv1.MiddlewarePackage{}
 	if err = cli.Get(ctx, sigs.ObjectKey{Name: o.Name}, mp); err == nil {
-		mpPatch := sigs.MergeFrom(mp.DeepCopy())
+		mpPatch := sigs.MergeFromWithOptions(mp.DeepCopy(), sigs.MergeFromWithOptimisticLock{})
 		if mp.Labels == nil {
 			mp.Labels = make(map[string]string)
 		}

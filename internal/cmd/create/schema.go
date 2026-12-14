@@ -18,7 +18,10 @@ package create
 
 import (
 	"encoding/json"
+	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -72,23 +75,35 @@ type FieldSchema struct {
 	// Min is the lower bound for numeric fields (inclusive).
 	//
 	// Min 是数值字段的下界（含）。
-	Min float64 `json:"min"`
+	Min json.Number `json:"min"`
 
 	// Max is the upper bound for numeric fields (inclusive).
 	//
 	// Max 是数值字段的上界（含）。
-	Max float64 `json:"max"`
+	Max json.Number `json:"max"`
 
 	// Options is a comma-separated list of allowed values for enum fields.
 	//
 	// Options 是 enum 类型字段的逗号分隔允许值列表。
-	Options string `json:"options"`
+	Options enumOptions `json:"options"`
 
 	// Patterns holds multiple validation rules, each with its own regex and description.
 	// Primarily used by the password type.
 	//
 	// Patterns 保存多条验证规则，每条规则有独立的正则和描述，主要用于 password 类型。
 	Patterns []PatternRule `json:"patterns"`
+}
+
+// Older packages use comma-separated options; newer ones store an array.
+type enumOptions []string
+
+func (o *enumOptions) UnmarshalJSON(data []byte) error {
+	var csv string
+	if err := json.Unmarshal(data, &csv); err == nil {
+		*o = parseEnumOptions(csv)
+		return nil
+	}
+	return json.Unmarshal(data, (*[]string)(o))
 }
 
 // PatternRule defines a validation pattern with a human-readable description.
@@ -114,21 +129,24 @@ type PatternRule struct {
 //
 // Parsing rules:
 //   - A leaf node that is a string → attempt JSON unmarshal into FieldSchema.
-//   - Empty string or invalid JSON → skip (covers NecessaryIgnore-style fields like "repository").
+//   - Plain strings are ignored except for the platform-provided repository setting.
+//   - Invalid field definitions are reported with their path.
 //   - A non-string map value → recurse with the current key appended to prefix.
-func ParseNecessarySchema(raw map[string]interface{}) []*FieldSchema {
+func ParseNecessarySchema(raw map[string]interface{}) ([]*FieldSchema, error) {
 	var results []*FieldSchema
-	walkNecessary(raw, "", &results)
+	if err := walkNecessary(raw, "", &results); err != nil {
+		return nil, err
+	}
 	sort.Slice(results, func(i, j int) bool {
 		return results[i].Path < results[j].Path
 	})
-	return results
+	return results, nil
 }
 
 // walkNecessary is the internal recursive helper for ParseNecessarySchema.
 //
 // walkNecessary 是 ParseNecessarySchema 的内部递归辅助函数。
-func walkNecessary(node map[string]interface{}, prefix string, out *[]*FieldSchema) {
+func walkNecessary(node map[string]interface{}, prefix string, out *[]*FieldSchema) error {
 	for k, v := range node {
 		// Build the dot-separated path for this key.
 		//
@@ -143,13 +161,16 @@ func walkNecessary(node map[string]interface{}, prefix string, out *[]*FieldSche
 			// Non-leaf node: recurse deeper.
 			//
 			// 非叶子节点：继续向下递归。
-			walkNecessary(val, path, out)
+			if err := walkNecessary(val, path, out); err != nil {
+				return err
+			}
 
 		case string:
-			// Leaf node: skip empty strings silently.
-			//
-			// 叶子节点：静默跳过空字符串。
-			if val == "" {
+			if !strings.HasPrefix(strings.TrimSpace(val), "{") {
+				if path == "repository" {
+					// The platform normally supplies this scalar; a standalone CLI must ask for it.
+					*out = append(*out, &FieldSchema{Path: path, Type: "string", Label: "Image repository", Required: true, Default: val})
+				}
 				continue
 			}
 
@@ -158,10 +179,7 @@ func walkNecessary(node map[string]interface{}, prefix string, out *[]*FieldSche
 			// 尝试将字符串反序列化为 FieldSchema。
 			var fs FieldSchema
 			if err := json.Unmarshal([]byte(val), &fs); err != nil {
-				// Not valid JSON or not a schema definition — skip.
-				//
-				// 不是合法 JSON 或不是 schema 定义——跳过。
-				continue
+				return fmt.Errorf("invalid field definition for %s: %w", path, err)
 			}
 
 			// A valid schema must carry a non-empty type.
@@ -179,6 +197,58 @@ func walkNecessary(node map[string]interface{}, prefix string, out *[]*FieldSche
 			//
 			// 其他标量类型（bool、number、nil）不是 schema 定义——跳过。
 		}
+	}
+	return nil
+}
+
+// inputValue validates and converts the value written to spec.necessary.
+func (s *FieldSchema) inputValue(text string) (any, error) {
+	if text == "" {
+		if s.Required {
+			return nil, fmt.Errorf("%s is required", s.Path)
+		}
+		return "", nil
+	}
+	switch s.Type {
+	case "bool", "boolean":
+		return strconv.ParseBool(text)
+	case "int", "integer", "number":
+		var value any
+		var numeric float64
+		if s.Type == "number" {
+			f, err := strconv.ParseFloat(text, 64)
+			if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+				return nil, fmt.Errorf("%s requires a finite number", s.Path)
+			}
+			value, numeric = f, f
+		} else {
+			n, err := strconv.ParseInt(text, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("%s requires an integer", s.Path)
+			}
+			value, numeric = n, float64(n)
+		}
+		if s.Min != "" {
+			bound, err := s.Min.Float64()
+			if err != nil {
+				return nil, err
+			}
+			if numeric < bound {
+				return nil, fmt.Errorf("%s minimum is %s", s.Path, s.Min)
+			}
+		}
+		if s.Max != "" {
+			bound, err := s.Max.Float64()
+			if err != nil {
+				return nil, err
+			}
+			if numeric > bound {
+				return nil, fmt.Errorf("%s maximum is %s", s.Path, s.Max)
+			}
+		}
+		return value, nil
+	default:
+		return text, nil
 	}
 }
 
