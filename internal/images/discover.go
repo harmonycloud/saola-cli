@@ -28,9 +28,11 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/harmonycloud/saola-cli/internal/necessary"
 	"github.com/harmonycloud/saola-cli/internal/packagevalidator"
 
 	"gopkg.in/yaml.v3"
+	sigsyaml "sigs.k8s.io/yaml"
 )
 
 var embeddedImageLineRE = regexp.MustCompile(`(?m)^\s*([A-Za-z0-9_.-]*[Ii]mage[A-Za-z0-9_.-]*)\s*:\s*["']?([^"'\s]+)["']?`)
@@ -102,9 +104,7 @@ func DiscoverPackageImages(pkgDir string, repositories []string) (PackageMetadat
 		}
 		defaults, globe, parseErr := templateDefaults(file.Data)
 		if parseErr != nil {
-			// Keep scanning with safe defaults; some package files contain non-K8s YAML fragments.
-			defaults = map[string]any{}
-			globe = map[string]any{}
+			return PackageMetadata{}, nil, fmt.Errorf("%s: %w", file.Rel, parseErr)
 		}
 		for _, version := range versions {
 			for _, repo := range repositories {
@@ -353,6 +353,9 @@ func scanNodeImages(node *yaml.Node, file, path, version, repo string, repositor
 			key := node.Content[i].Value
 			value := node.Content[i+1]
 			nextPath := joinPath(path, key)
+			if nextPath == "spec.necessary" && isForm(value) {
+				continue
+			}
 			if isImageField(key) {
 				candidates = append(candidates, candidatesFromScalar(value, file, nextPath, version, repo, repositories, values)...)
 			}
@@ -497,6 +500,33 @@ func repositoryTagCandidate(node *yaml.Node, file, path, version, repo string, r
 	}}
 }
 
+func isForm(node *yaml.Node) bool {
+	ui := mappingChild(node, "uiSchema")
+	return ui != nil && ui.Kind == yaml.MappingNode && mappingScalar(mappingChild(node, "schema"), "type") == "object"
+}
+
+func necessaryDefaults(node *yaml.Node) (map[string]any, error) {
+	if !isForm(node) {
+		return defaultsFromNode(node), nil
+	}
+	data, err := yaml.Marshal(node)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := sigsyaml.YAMLToJSON(data)
+	if err != nil {
+		return nil, err
+	}
+	form, err := necessary.Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if form == nil {
+		return defaultsFromNode(node), nil
+	}
+	return form.Sample()
+}
+
 func templateDefaults(data []byte) (map[string]any, map[string]any, error) {
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	defaults := map[string]any{}
@@ -511,8 +541,12 @@ func templateDefaults(data []byte) (map[string]any, map[string]any, error) {
 		if spec == nil {
 			continue
 		}
-		if necessary := mappingChild(spec, "necessary"); necessary != nil {
-			mergeMaps(defaults, defaultsFromNode(necessary))
+		if node := mappingChild(spec, "necessary"); node != nil {
+			fields, err := necessaryDefaults(node)
+			if err != nil {
+				return nil, nil, err
+			}
+			mergeMaps(defaults, fields)
 		}
 		if globeNode := mappingChild(spec, "globe"); globeNode != nil {
 			mergeMaps(globe, valuesFromNode(globeNode))

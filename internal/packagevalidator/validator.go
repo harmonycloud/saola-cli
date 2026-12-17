@@ -33,6 +33,7 @@ import (
 	"strings"
 
 	zeusv1 "github.com/harmonycloud/opensaola/api/v1"
+	"github.com/harmonycloud/saola-cli/internal/necessary"
 	"github.com/harmonycloud/saola-cli/internal/packager"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -315,14 +316,25 @@ func definitionDirectoryMatches(dir, kind string) bool {
 
 // A baseline renders its parameters first, then uses them to render configuration values.
 // Keep each reference separate: baselines can supply different types or feature settings.
-func (v *validator) collectConfigurationValues(path string, index int, configs []zeusv1.Configuration, preActions []zeusv1.PreAction, necessary, parameters []byte, globe *runtime.RawExtension) {
-	if len(configs) == 0 {
+func (v *validator) collectConfigurationValues(path string, index int, configs []zeusv1.Configuration, preActions []zeusv1.PreAction, rawNecessary, parameters []byte, globe *runtime.RawExtension) {
+	form, err := necessary.Parse(rawNecessary)
+	if err != nil {
+		v.addIssue(path, index, err.Error())
+		return
+	}
+	if len(configs) == 0 && form == nil {
 		return
 	}
 	values := defaultTemplateValues()
-	if len(necessary) != 0 {
+	if form != nil {
+		values.Necessary, err = form.Sample()
+		if err != nil {
+			v.addIssue(path, index, err.Error())
+			return
+		}
+	} else if len(rawNecessary) != 0 {
 		var fields map[string]any
-		if err := json.Unmarshal(necessary, &fields); err != nil {
+		if err := json.Unmarshal(rawNecessary, &fields); err != nil {
 			v.addIssue(path, index, fmt.Sprintf("decode necessary: %v", err))
 			return
 		}

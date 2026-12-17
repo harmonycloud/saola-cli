@@ -32,6 +32,7 @@ import (
 	saolaconsts "github.com/harmonycloud/saola-cli/internal/consts"
 	zeusk8s "github.com/harmonycloud/saola-cli/internal/k8s"
 	"github.com/harmonycloud/saola-cli/internal/lang"
+	"github.com/harmonycloud/saola-cli/internal/necessary"
 	"github.com/harmonycloud/saola-cli/internal/packages"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -348,10 +349,98 @@ func runInteractiveMiddleware(ctx context.Context, cfg *config.Config, cli sigs.
 	//
 	// 步骤 4：根据 baseline schema 构建 necessary 字段表单。
 	// ----------------------------------------------------------------
+	necessaryNested, shown, err := collectNecessary(ctx, cli, selected, promptField)
+	if err != nil {
+		return err
+	}
+
+	// ----------------------------------------------------------------
+	// Step 5: Build the Middleware object and show a YAML preview.
+	//
+	// 步骤 5：构建 Middleware 对象并展示 YAML 预览。
+	// ----------------------------------------------------------------
+
+	necessaryBytes, err := json.Marshal(necessaryNested)
+	if err != nil {
+		return fmt.Errorf("marshal necessary: %w", err)
+	}
+
+	mw := &zeusv1.Middleware{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: "middleware.cn/v1",
+			Kind:       "Middleware",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+			Labels: map[string]string{
+				zeusv1.LabelPackageName:     selected.PackageSecretName,
+				zeusv1.LabelPackageVersion:  selected.PackageVersion,
+				zeusv1.LabelComponent:       selected.Component,
+				saolaconsts.LabelDefinition: selected.Name,
+			},
+		},
+		Spec: zeusv1.MiddlewareSpec{
+			Baseline:         selected.Name,
+			OperatorBaseline: selected.Baseline.Spec.OperatorBaseline,
+			Necessary:        runtime.RawExtension{Raw: necessaryBytes},
+		},
+	}
+
+	preview := mw.DeepCopy()
+	preview.Spec.Necessary.Raw, err = json.Marshal(shown)
+	if err != nil {
+		return fmt.Errorf("marshal necessary preview: %w", err)
+	}
+	yamlBytes, err := sigsyaml.Marshal(preview)
+	if err != nil {
+		return fmt.Errorf("marshal preview yaml: %w", err)
+	}
+	fmt.Fprintf(os.Stdout, "\n--- %s / Preview ---\n%s\n", lang.T("预览", "Preview"), string(yamlBytes))
+
+	// ----------------------------------------------------------------
+	// Step 6: Confirm and create.
+	//
+	// 步骤 6：确认并创建资源。
+	// ----------------------------------------------------------------
+	var confirm bool
+	if err = huh.NewForm(
+		huh.NewGroup(
+			huh.NewConfirm().
+				Title(lang.T("确认创建？", "Confirm creation?")).
+				Value(&confirm),
+		),
+	).Run(); err != nil {
+		return err
+	}
+
+	if !confirm {
+		fmt.Fprintln(os.Stdout, lang.T("已取消", "Canceled"))
+		return nil
+	}
+
+	if err = zeusk8s.CreateMiddleware(ctx, cli, mw); err != nil {
+		return fmt.Errorf("create middleware %s/%s: %w", namespace, name, err)
+	}
+
+	fmt.Fprintf(os.Stdout, "middleware/%s created\n", name)
+	return nil
+}
+
+func collectNecessary(ctx context.Context, cli sigs.Client, selected *baselineEntry, ask func(necessary.Field) (any, error)) (map[string]any, map[string]any, error) {
+	raw := selected.Baseline.Spec.Necessary.Raw
+	form, err := necessary.Parse(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	if form != nil {
+		return form.Fill(ask)
+	}
+
 	var necessaryRaw map[string]interface{}
-	if len(selected.Baseline.Spec.Necessary.Raw) > 0 {
-		if err = json.Unmarshal(selected.Baseline.Spec.Necessary.Raw, &necessaryRaw); err != nil {
-			return fmt.Errorf("parse baseline necessary: %w", err)
+	if len(raw) > 0 {
+		if err = json.Unmarshal(raw, &necessaryRaw); err != nil {
+			return nil, nil, fmt.Errorf("parse baseline necessary: %w", err)
 		}
 	}
 
@@ -361,7 +450,7 @@ func runInteractiveMiddleware(ctx context.Context, cfg *config.Config, cli sigs.
 	if len(necessaryRaw) > 0 {
 		schemas, err := ParseNecessarySchema(necessaryRaw)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 
 		for _, s := range schemas {
@@ -386,7 +475,7 @@ func runInteractiveMiddleware(ctx context.Context, cfg *config.Config, cli sigs.
 			case "enum":
 				opts := s.Options
 				if len(opts) == 0 {
-					return fmt.Errorf("enum field %s has no options", s.Path)
+					return nil, nil, fmt.Errorf("enum field %s has no options", s.Path)
 				}
 				huhOpts := toHuhOptions(opts)
 				// Ensure the default is a valid option; if not, leave val blank
@@ -519,7 +608,7 @@ func runInteractiveMiddleware(ctx context.Context, cfg *config.Config, cli sigs.
 			if err = huh.NewForm(
 				huh.NewGroup(fields...),
 			).Run(); err != nil {
-				return err
+				return nil, nil, err
 			}
 		}
 	}
@@ -531,78 +620,18 @@ func runInteractiveMiddleware(ctx context.Context, cfg *config.Config, cli sigs.
 	for _, c := range collectors {
 		value, err := c.schema.inputValue(*c.ptr)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		flatValues[c.schema.Path] = value
 	}
 
-	// ----------------------------------------------------------------
-	// Step 5: Build the Middleware object and show a YAML preview.
-	//
-	// 步骤 5：构建 Middleware 对象并展示 YAML 预览。
-	// ----------------------------------------------------------------
-	necessaryNested := BuildNecessaryValues(flatValues)
-
-	necessaryBytes, err := json.Marshal(necessaryNested)
-	if err != nil {
-		return fmt.Errorf("marshal necessary: %w", err)
+	data := BuildNecessaryValues(flatValues)
+	for _, c := range collectors {
+		if c.schema.Type == "password" {
+			flatValues[c.schema.Path] = "******"
+		}
 	}
-
-	mw := &zeusv1.Middleware{
-		TypeMeta: metav1.TypeMeta{
-			APIVersion: "middleware.cn/v1",
-			Kind:       "Middleware",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-			Labels: map[string]string{
-				zeusv1.LabelPackageName:     selected.PackageSecretName,
-				zeusv1.LabelPackageVersion:  selected.PackageVersion,
-				zeusv1.LabelComponent:       selected.Component,
-				saolaconsts.LabelDefinition: selected.Name,
-			},
-		},
-		Spec: zeusv1.MiddlewareSpec{
-			Baseline:         selected.Name,
-			OperatorBaseline: selected.Baseline.Spec.OperatorBaseline,
-			Necessary:        runtime.RawExtension{Raw: necessaryBytes},
-		},
-	}
-
-	yamlBytes, err := sigsyaml.Marshal(mw)
-	if err != nil {
-		return fmt.Errorf("marshal preview yaml: %w", err)
-	}
-	fmt.Fprintf(os.Stdout, "\n--- %s / Preview ---\n%s\n", lang.T("预览", "Preview"), string(yamlBytes))
-
-	// ----------------------------------------------------------------
-	// Step 6: Confirm and create.
-	//
-	// 步骤 6：确认并创建资源。
-	// ----------------------------------------------------------------
-	var confirm bool
-	if err = huh.NewForm(
-		huh.NewGroup(
-			huh.NewConfirm().
-				Title(lang.T("确认创建？", "Confirm creation?")).
-				Value(&confirm),
-		),
-	).Run(); err != nil {
-		return err
-	}
-
-	if !confirm {
-		fmt.Fprintln(os.Stdout, lang.T("已取消", "Canceled"))
-		return nil
-	}
-
-	if err = zeusk8s.CreateMiddleware(ctx, cli, mw); err != nil {
-		return fmt.Errorf("create middleware %s/%s: %w", namespace, name, err)
-	}
-
-	fmt.Fprintf(os.Stdout, "middleware/%s created\n", name)
-	return nil
+	return data, BuildNecessaryValues(flatValues), nil
 }
 
 // runInteractiveOperator runs the interactive MiddlewareOperator creation flow.

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-17
+
+### Added
+- Interactive `saola create` supports nested YAML forms in `MiddlewareBaseline.spec.necessary`. It preserves typed values, ordered arrays, boolean false and empty strings, and validates conditional rules before displaying the preview. Passwords are masked in the preview.
+- Use a controller with nested form support, starting with OpenSaola v1.8.0. With OpenSaola v1.7.0, keep using legacy packages. File-based creation continues to submit the supplied values.
+
+### Fixed
+- `validate`, `build`, directory upgrades and image discovery render typed offline samples for nested forms. Descriptors no longer reach templates as business values. Sample values are never submitted when creating instances.
+
 ## [1.2.0] - 2026-12-15
 
 ### Added

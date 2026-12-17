@@ -288,3 +288,47 @@ func TestDuplicatePublishedDefinitions(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateFormBaseline(t *testing.T) {
+	files := validFiles(`apiVersion: v1
+kind: ConfigMap
+metadata: {name: '{{ .Values.name }}'}
+`)
+	const baseline = `apiVersion: middleware.cn/v1
+kind: MiddlewareBaseline
+metadata: {name: new-form}
+spec:
+  necessary:
+    schema: {type: object}
+    uiSchema: {}
+    count:
+      schema: {type: integer, minimum: 0, default: 0}
+    resource:
+      schema: {type: object}
+      volumes:
+        schema:
+          type: array
+          minItems: 2
+          items:
+            type: object
+            properties:
+              size: {type: string, pattern: '^[0-9]+Gi$'}
+  parameters:
+    size: '{{ index .Necessary.resource.volumes 1 "size" }}'
+    count: '{{ if eq .Necessary.count 0 }}zero{{ end }}'
+`
+	const key = "baselines/array.yaml"
+	files[key] = []byte(baseline + `  configurations:
+    - name: test-config
+      values:
+        name: "{{ .Parameters.count }}-{{ .Parameters.size }}"
+`)
+	if _, err := ValidateFiles(files); err != nil {
+		t.Fatal(err)
+	}
+	// Schema errors are still actionable if the baseline has no configurations.
+	files[key] = []byte(strings.Replace(baseline, "default: 0", "default: -1", 1))
+	if _, err := ValidateFiles(files); err == nil || !strings.Contains(err.Error(), key) || !strings.Contains(err.Error(), "spec.necessary.count") {
+		t.Fatalf("unexpected default error: %v", err)
+	}
+}

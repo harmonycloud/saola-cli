@@ -33,12 +33,12 @@ Saola manages the following middleware through OpenSaola operator packages:
 
 ## Installation
 
-> This guide covers [Saola CLI v1.2.0](https://github.com/harmonycloud/saola-cli/releases/tag/v1.2.0). Run `saola version` before using `upgrade --wait` in scripts. Version 1.1.0 lacks the `UPGRADE` column and can report success when the target package is rejected.
+> This guide covers [Saola CLI v1.3.0](https://github.com/harmonycloud/saola-cli/releases/tag/v1.3.0). Run `saola version` before using `upgrade --wait` in scripts. Version 1.1.0 lacks the `UPGRADE` column and can report success when the target package is rejected.
 
 ### Build from source
 
 ```bash
-git clone --branch v1.2.0 https://github.com/harmonycloud/saola-cli.git
+git clone --branch v1.3.0 https://github.com/harmonycloud/saola-cli.git
 cd saola-cli
 make build
 ```
@@ -52,7 +52,7 @@ cp bin/saola /usr/local/bin/
 ### go install
 
 ```bash
-go install github.com/harmonycloud/saola-cli/cmd/saola@v1.2.0
+go install github.com/harmonycloud/saola-cli/cmd/saola@v1.3.0
 ```
 
 ## Quick Start

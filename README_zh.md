@@ -33,12 +33,12 @@ Saola 通过 OpenSaola Operator 包管理以下中间件：
 
 ## 安装
 
-> 本文适用于 [Saola CLI v1.2.0](https://github.com/harmonycloud/saola-cli/releases/tag/v1.2.0)。在脚本中使用 `upgrade --wait` 前，请用 `saola version` 核对版本。v1.1.0 没有 `UPGRADE` 列，目标包安装被拒时仍可能返回成功。
+> 本文适用于 [Saola CLI v1.3.0](https://github.com/harmonycloud/saola-cli/releases/tag/v1.3.0)。在脚本中使用 `upgrade --wait` 前，请用 `saola version` 核对版本。v1.1.0 没有 `UPGRADE` 列，目标包安装被拒时仍可能返回成功。
 
 ### 从源码构建
 
 ```bash
-git clone --branch v1.2.0 https://github.com/harmonycloud/saola-cli.git
+git clone --branch v1.3.0 https://github.com/harmonycloud/saola-cli.git
 cd saola-cli
 make build
 ```
@@ -52,7 +52,7 @@ cp bin/saola /usr/local/bin/
 ### go install
 
 ```bash
-go install github.com/harmonycloud/saola-cli/cmd/saola@v1.2.0
+go install github.com/harmonycloud/saola-cli/cmd/saola@v1.3.0
 ```
 
 ## 快速上手
