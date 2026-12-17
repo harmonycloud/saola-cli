@@ -1493,7 +1493,51 @@ Run `saola create` (without the `-f` argument) to enter interactive creation mod
 
 ### 7.2 JSON Schema Support
 
-Interactive mode parses JSON Schema from the baseline's `spec.necessary` field and supports the following field types:
+#### Nested YAML forms
+
+The CLI recognizes a nested form when the root of `MiddlewareBaseline.spec.necessary` contains both `schema.type: object` and an object-valued `uiSchema`. Use a controller that supports this format. Keep legacy packages on OpenSaola v1.7.0.
+
+```yaml
+# MiddlewareBaseline.spec.necessary
+schema: {type: object}
+uiSchema: {"ui:order": [replicas, volumes, repository]}
+replicas:
+  schema: {type: integer, enum: [2, 4], default: 2}
+  uiSchema: {"ui:widget": select}
+volumes:
+  schema:
+    type: array
+    minItems: 1
+    items:
+      type: object
+      properties:
+        size: {type: string, pattern: '^[0-9]+Gi$'}
+        storageClass: {type: string, minLength: 1}
+  uiSchema:
+    items: {"ui:order": [size, storageClass]}
+repository:
+  schema: {type: string}
+  uiSchema: {"ui:widget": hidden}
+```
+
+`saola create` follows the field order and preserves numbers, booleans, empty strings and arrays. It asks for a length before prompting for items in a variable-length array. Selectors support `enum` and `oneOf` with constant choices. Passwords are masked during entry and in the YAML preview. The CLI prompts for hidden fields without defaults, including the target image repository.
+
+Submit only business values. Include all declared fields, including properties of array items. The form's `required` lists are UI hints. Interactive creation checks the assembled object against the schema, including conditional rules, before the preview. For `saola create -f`, supply the values directly in the manifest. The CLI leaves omitted fields unset.
+
+```yaml
+# Middleware.spec.necessary
+replicas: 2
+volumes:
+  - size: 20Gi
+    storageClass: standard
+repository: registry.example.com/middleware
+```
+
+Validation, builds, directory upgrades and image discovery render templates using offline samples. These samples never populate an instance. For a constraint that prevents sample generation, supply a valid `default` or `examples` in the field schema. Keep real credentials out of samples. Image discovery covers only branches selected during rendering.
+
+#### Legacy JSON string forms
+
+The following field types apply to legacy forms.
 
 | Type | Form Component | Validation Rules |
 |------|---------------|-----------------|
@@ -1533,7 +1577,7 @@ When a baseline declares a plain string at `spec.necessary.repository`, the form
 
 **Value collection and nesting**:
 
-User input values are collected as a flat map keyed by dot-separated paths (e.g., `resource.postgresql.limits.cpu`), then converted to a nested structure via `BuildNecessaryValues()`:
+Legacy form inputs are collected as a flat map keyed by dot-separated paths (e.g., `resource.postgresql.limits.cpu`), then converted to a nested structure via `BuildNecessaryValues()`:
 
 ```
 {"resource.postgresql.limits.cpu": "1"}

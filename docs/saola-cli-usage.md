@@ -1493,7 +1493,51 @@ saola get all -n my-ns
 
 ### 7.2 JSON Schema 支持
 
-交互式模式从 baseline 的 `spec.necessary` 字段解析 JSON Schema，支持以下字段类型：
+#### 逐层 YAML 表单
+
+根节点同时包含 `schema.type: object` 和对象形式的 `uiSchema` 时，CLI 按逐层 YAML 表单解析 `MiddlewareBaseline.spec.necessary`。请搭配支持该格式的 OpenSaola 控制器使用。OpenSaola v1.7.0 请继续使用旧版包。
+
+```yaml
+# MiddlewareBaseline.spec.necessary
+schema: {type: object}
+uiSchema: {"ui:order": [replicas, volumes, repository]}
+replicas:
+  schema: {type: integer, enum: [2, 4], default: 2}
+  uiSchema: {"ui:widget": select}
+volumes:
+  schema:
+    type: array
+    minItems: 1
+    items:
+      type: object
+      properties:
+        size: {type: string, pattern: '^[0-9]+Gi$'}
+        storageClass: {type: string, minLength: 1}
+  uiSchema:
+    items: {"ui:order": [size, storageClass]}
+repository:
+  schema: {type: string}
+  uiSchema: {"ui:widget": hidden}
+```
+
+`saola create` 按字段顺序提示输入，保留数值、布尔值、空字符串和数组。固定长度的数组直接填写各项，其他数组先选择长度。下拉菜单支持 `enum` 和带 `const` 的 `oneOf`。密码输入和 YAML 预览均会遮蔽密码。隐藏字段缺少默认值时仍需填写，例如部署环境的镜像仓库。
+
+实例只提交业务值。所有声明的业务字段都应提供，包括数组元素中的字段。表单的 `required` 列表仅用作 UI 提示。交互创建会在预览前校验完整对象，包括跨字段条件。使用 `saola create -f` 时直接在清单中提供以下形式的值，CLI 不会补默认值。
+
+```yaml
+# Middleware.spec.necessary
+replicas: 2
+volumes:
+  - size: 20Gi
+    storageClass: standard
+repository: registry.example.com/middleware
+```
+
+`validate`、`build`、目录升级和镜像发现使用离线样例渲染模板。样例不会写入实例。遇到无法自动生成样例的约束时，请在字段的 `schema` 中提供符合约束的 `default` 或 `examples`，请勿使用真实密码。镜像发现仅覆盖渲染时选中的分支。
+
+#### 旧版 JSON 字符串表单
+
+旧版字段继续按以下规则解析。
 
 | 类型 | 表单组件 | 验证规则 |
 |------|----------|----------|
@@ -1533,7 +1577,7 @@ saola get all -n my-ns
 
 **值收集与嵌套**：
 
-用户输入的值按点分隔路径（如 `resource.postgresql.limits.cpu`）收集为扁平 map，然后通过 `BuildNecessaryValues()` 转换为嵌套结构：
+旧版表单中，用户输入的值按点分隔路径（如 `resource.postgresql.limits.cpu`）收集为扁平 map，然后通过 `BuildNecessaryValues()` 转换为嵌套结构：
 
 ```
 {"resource.postgresql.limits.cpu": "1"}

@@ -1127,3 +1127,33 @@ func TestExpandImageSkipsEmptyPathSegments(t *testing.T) {
 		}
 	}
 }
+
+func TestDiscoverFormImages(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "metadata.yaml"), "name: app\nversion: 1.0.0\n")
+	path := filepath.Join(dir, "baselines", "form.yaml")
+	const baseline = `kind: MiddlewareBaseline
+metadata: {name: sample}
+spec:
+  necessary:
+    schema: {type: object, description: "image: docs.example/ignore:latest"}
+    uiSchema: {}
+    app:
+      schema: {type: object}
+      tag:
+        schema: {type: string, default: v2, enum: [v1, v2]}
+  parameters:
+    image: "{{ .Necessary.repository }}/db:{{ .Necessary.app.tag }}"
+`
+	writeFile(t, path, baseline)
+	repos := []string{"repo.example/test"}
+	_, groups, err := DiscoverPackageImages(dir, repos)
+	if err != nil || len(groups) != 1 {
+		t.Fatalf("groups=%v err=%v", groups, err)
+	}
+	assertCandidateImages(t, groups, "db:v2", []string{"repo.example/test/db:v2"})
+	writeFile(t, path, strings.Replace(baseline, "default: v2", "default: v3", 1))
+	if _, _, err := DiscoverPackageImages(dir, repos); err == nil || !strings.Contains(err.Error(), "spec.necessary.app.tag") {
+		t.Fatalf("invalid form was silently ignored: %v", err)
+	}
+}
