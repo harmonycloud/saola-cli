@@ -29,6 +29,7 @@ import (
 	imagescmd "github.com/harmonycloud/saola-cli/internal/cmd/images"
 	inspectcmd "github.com/harmonycloud/saola-cli/internal/cmd/inspect"
 	installcmd "github.com/harmonycloud/saola-cli/internal/cmd/install"
+	resolvecmd "github.com/harmonycloud/saola-cli/internal/cmd/resolve"
 	runcmd "github.com/harmonycloud/saola-cli/internal/cmd/run"
 	uninstallcmd "github.com/harmonycloud/saola-cli/internal/cmd/uninstall"
 	upgradecmd "github.com/harmonycloud/saola-cli/internal/cmd/upgrade"
@@ -85,6 +86,7 @@ func NewRootCmd() *cobra.Command {
 		installcmd.NewCmdInstall(cfg),
 		uninstallcmd.NewCmdUninstall(cfg),
 		upgradecmd.NewCmdUpgrade(cfg),
+		resolvecmd.NewCmdResolve(cfg),
 		buildcmd.NewCmdBuild(cfg),
 		inspectcmd.NewCmdInspect(cfg),
 		validatecmd.NewCmdValidate(cfg),
