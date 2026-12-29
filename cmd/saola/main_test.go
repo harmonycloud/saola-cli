@@ -214,3 +214,45 @@ func TestResumeUpgrade(t *testing.T) {
 		})
 	}
 }
+func TestResolveFieldConflict(t *testing.T) {
+	const id = "conflict-0123456789abcdef0123456789abcdef"
+	for _, i := range instances {
+		t.Run(i.verb, func(t *testing.T) {
+			var submitted atomic.Bool
+			api := i.api(t, func() map[string]any {
+				if submitted.Load() {
+					return i.object("2", "True", nil)
+				}
+				result := i.object("2", "False", nil)
+				result["status"] = map[string]any{"state": "Unavailable", "conditions": []metav1.Condition{{
+					Type: "FieldConflict", Status: metav1.ConditionTrue, ObservedGeneration: 1,
+					Message: `{"id":"` + id + `","apiVersion":"apps/v1","name":"db","kind":"Deployment","path":".spec.template.metadata.annotations.team","operation":"Remove","strategies":["keep-live","use-desired"]}`,
+				}}}
+				return result
+			}, func() { submitted.Store(true) })
+			out := runCLI(t, api, 0, "get", i.verb, "db")
+			if !strings.Contains(out, "Conflict") {
+				t.Fatal(out)
+			}
+			out = runCLI(t, api, 0, "resolve", i.verb, "db")
+			if !strings.Contains(out, "Confirm removal") || !strings.Contains(out, "--id "+id+" --keep-live") {
+				t.Fatal(out)
+			}
+			out = runCLI(t, api, 0, "resolve", i.verb, "db", "-o", "json")
+			var r map[string]any
+			if json.Unmarshal([]byte(out), &r) != nil || r["id"] != id {
+				t.Fatal(out)
+			}
+			for _, args := range [][]string{{"--id", "stale", "--keep-live"}, {"--keep-live"}, {"--id", id, "--keep-live", "--use-desired"}, {"--id", id}, {"--wait", "1s"}, {"-o", "json", "--id", id, "--keep-live"}} {
+				runCLI(t, api, 1, append([]string{"resolve", i.verb, "db"}, args...)...)
+			}
+			if submitted.Load() {
+				t.Fatal("preview or invalid request changed the resource")
+			}
+			out = runCLI(t, api, 0, "resolve", i.verb, "db", "--id", id, "--keep-live", "--wait", "2s")
+			if !submitted.Load() || !strings.Contains(out, "confirmed publication") {
+				t.Fatal(out)
+			}
+		})
+	}
+}

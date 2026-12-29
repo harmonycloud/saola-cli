@@ -388,6 +388,8 @@ The first attempt targeted `1.1.0`. Installation was rejected while the old inst
 | `UPGRADE` | How the CLI decides | Next step |
 |---|---|---|
 | `InProgress` | A `middleware.cn/update` request exists, publication is in progress, or `Updating=Unknown` | Wait. A new request takes precedence over a retained result. |
+| `Conflict` | The controller reported a field conflict for this generation | Run `saola resolve` to review it. Waiting cannot approve a deletion. |
+| `Resolving` | A decision is pending verification | Wait for the result. Review any new conflict separately. |
 | `Retrying` | After the switch, `middleware.cn/pending-upgrade` remains and `Updating=False` for the current generation | Investigate `message` and keep the publication record intact. |
 | `Failed` | No pending markers and the latest `Updating=False` | Check which target failed and why. Fix the cause before resubmitting. |
 | `Succeeded` | No pending markers and the latest `Updating=True` | Verify the target baseline, workload and original data. |
@@ -408,6 +410,30 @@ saola get middleware my-redis -n my-ns -o json |
 - A different target is rejected while a request is queued. With only a pending publication record, the CLI warns and submits the new target. Use `get` for inspection to avoid changing targets.
 
 **Compatibility.** OpenSaola v1.6.0 may omit upgrade results. Saola CLI v1.3.0 still checks the actual version, baseline and current-generation state. saola-cli v1.1.0 lacks the `UPGRADE` column and can report success while the old version is `Available`. Update the CLI first for automation that relies on exit codes.
+
+---
+
+#### saola resolve middleware / operator
+
+The controller preserves independent live settings automatically when it can still apply the requested changes. A conflict can occur during an upgrade or an ordinary edit. When a review is needed, `upgrade --wait` exits early with a nonzero status and prints the command to inspect the conflict.
+
+These commands read the affected resource, configuration source and field location from status. They do not submit a decision.
+
+```bash
+saola --lang en resolve middleware my-redis -n my-ns
+saola --lang en resolve operator my-redis-op -n my-ns
+saola resolve middleware my-redis -n my-ns -o json
+```
+
+Use one of the choices offered by the preview. Replace `$ID` with the current review ID.
+
+- To keep the live field, run `saola resolve middleware my-redis -n my-ns --id "$ID" --keep-live --wait 2m`. This preserves the field for this withdrawal. Declare it in the instance or package if you want to manage it permanently.
+- If you have verified that the listed field should be removed, run `saola resolve middleware my-redis -n my-ns --id "$ID" --use-desired --wait 2m`.
+- If there are no choices, inspect the live resource and the source configuration. Declare the settings to keep and publish normally. Do not delete instances or history Secrets or relax ownership checks.
+
+Previews hide business values. An ID covers a single conflict. Review again when the instance, target or live configuration changes. A timeout does not cancel a submitted choice. A preview showing no conflict or JSON `null` only means that no current review is reported. Check the observed generation, publication result, running images, mounts and application data separately.
+
+Use a controller supporting `FieldConflict` and a CLI that includes `resolve`. CLI v1.3.0 has no resolve command. Older clients can submit a revised declaration that explicitly retains the required fields.
 
 ---
 

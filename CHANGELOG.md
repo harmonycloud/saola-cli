@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-29
+
+### Added
+- Review a blocked middleware or operator publication with `saola resolve`. Preview the affected field in Chinese, English or JSON and submit one decision for the current review when the controller offers it.
+- Show `Conflict` and `Resolving` separately in the upgrade column and print the review command when a waiting upgrade needs input.
+
 ## [1.3.0] - 2026-12-17
 
 ### Added

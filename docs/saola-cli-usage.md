@@ -388,6 +388,8 @@ my-redis   Available     2.0.0     Succeeded
 | `UPGRADE` | 判断依据 | 下一步 |
 |---|---|---|
 | `InProgress` | 有 `middleware.cn/update` 请求，或正在发布，或 `Updating=Unknown` | 等待处理。新请求优先于历史结果。 |
+| `Conflict` | 控制器为当前代报告了现场配置冲突 | 先运行 `saola resolve` 查看。反复等待不会替你决定是否删除。 |
+| `Resolving` | 已提交处理方式，仍在等待控制器核对 | 等待结果。若出现新的冲突，重新查看。 |
 | `Retrying` | 已切包，`middleware.cn/pending-upgrade` 存在且当前代 `Updating=False` | 按 `message` 排障，保留发布记录。 |
 | `Failed` | 没有待处理标记，最近的 `Updating=False` | 核对失败目标和原因，修复后再提交。 |
 | `Succeeded` | 没有待处理标记，最近的 `Updating=True` | 验证目标基线、实际工作负载和原业务数据。 |
@@ -408,6 +410,30 @@ saola get middleware my-redis -n my-ns -o json |
 - 排队时指定不同目标会被拒绝。仅剩待发布记录时，指定不同目标会收到警告，CLI 随后会提交新请求。排查时用 `get` 查看状态，避免无意切换目标。
 
 **版本兼容。** OpenSaola v1.6.0 可能缺少升级结果，Saola CLI v1.3.0 仍核对实际版本、基线和当前代状态。saola-cli v1.1.0 没有 `UPGRADE` 列，在旧版仍为 `Available` 时可能误报成功。依赖退出码的自动化应先更新 CLI。
+
+---
+
+#### saola resolve middleware / operator
+
+如果本次改动可以同时保留额外的现场配置和满足新声明，控制器会自动处理。只有需要核对的变更才会出现 `Conflict`。它也可能出现在普通编辑中。升级命令带 `--wait` 时，遇到需要处理的冲突会提前返回非零退出码，并打印查询命令。
+
+先查看受影响的资源、来源配置和字段位置。下面的命令只读取状态，不会提交变更。
+
+```bash
+saola resolve middleware my-redis -n my-ns
+saola resolve operator my-redis-op -n my-ns
+saola resolve middleware my-redis -n my-ns -o json
+```
+
+只有输出提供选择时，才使用其中一条命令。将示例中的 `$ID` 换成本次编号。这里的删除仅指所列配置项。
+
+- 想继续使用现场的配置，执行 `saola resolve middleware my-redis -n my-ns --id "$ID" --keep-live --wait 2m`。本次撤回会保留该项，不会把它自动写进你的参数。若由包长期维护，请在包或实例中明确声明。
+- 已核实这项配置应随本次更新移除，执行 `saola resolve middleware my-redis -n my-ns --id "$ID" --use-desired --wait 2m`。
+- 没有可选命令时，核对现场和来源配置，在目标声明中写清要保留的内容，再按正常流程发布。不要删除实例、历史 Secret 或放宽资源归属校验。
+
+预览隐藏业务值。编号仅适用于当前冲突。实例、目标或现场配置有变化时须重新核对。等待超时不会取消已经提交的选择。普通预览没有冲突或 JSON 输出为 `null`，只说明当前未报告冲突。仍须用 `get` 查看当前代次和发布结果，核对实际镜像、挂载和业务读写。可加 `--lang en` 查看英文说明。
+
+此功能需要支持 `FieldConflict` 的控制器和包含 `resolve` 的 CLI。v1.3.0 CLI 没有此命令。旧客户端可通过显式补齐需要保留的声明继续发布。
 
 ---
 

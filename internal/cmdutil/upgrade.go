@@ -205,6 +205,9 @@ func (target UpgradeTarget) Result(obj metav1.Object, baseline string, state zeu
 		}
 		return false, nil
 	}
+	if owner, ok := obj.(client.Object); ok && activeReview(obj, conditions) != nil && !HasChoice(obj) {
+		return false, fmt.Errorf(lang.T("需要确认现场配置，请运行 %s", "A field requires review. Run %s"), ResolveCommand(owner))
+	}
 	applied := obj.GetLabels()[zeusv1.LabelPackageVersion] == target.Version && baseline == target.Baseline
 	if _, pending := obj.GetAnnotations()[pendingUpgrade]; pending {
 		return false, nil
@@ -255,6 +258,9 @@ func WaitForUpgrade(ctx context.Context, cli client.Reader, obj client.Object, t
 			}
 			done, failure := target.Result(live, s.baseline, s.state, s.observed, s.conditions, s.reason)
 			if failure != nil {
+				if activeReview(live, s.conditions) != nil {
+					return fmt.Errorf("%s: %w", label, failure)
+				}
 				return fmt.Errorf("%s upgrade failed: %w", label, failure)
 			}
 			if done {
@@ -287,6 +293,12 @@ func UpgradeSummary(obj metav1.Object, conditions []metav1.Condition) string {
 	if _, requested := obj.GetAnnotations()[zeusv1.LabelUpdate]; requested {
 		return "InProgress"
 	}
+	if activeReview(obj, conditions) != nil {
+		if HasChoice(obj) {
+			return "Resolving"
+		}
+		return "Conflict"
+	}
 	c := meta.FindStatusCondition(conditions, zeusv1.CondTypeUpdating)
 	if _, pending := obj.GetAnnotations()[pendingUpgrade]; pending {
 		if c != nil && c.ObservedGeneration == obj.GetGeneration() && c.Status == metav1.ConditionFalse {
@@ -294,7 +306,7 @@ func UpgradeSummary(obj metav1.Object, conditions []metav1.Condition) string {
 		}
 		return "InProgress"
 	}
-	if c == nil {
+	if c == nil || (c.ObservedGeneration > 0 && c.ObservedGeneration != obj.GetGeneration()) {
 		return "-"
 	}
 	switch c.Status {
